@@ -100,14 +100,16 @@ export default function ArchivedClasses() {
     });
   };
 
-  const formatArchivedAgo = (ts?: number) => {
+  const formatArchivedAgo = (ts?: number | string) => {
     if (!ts) return t("archived:card.format.archived");
-    const days = Math.floor((Date.now() - ts) / 86400000);
+    const timestamp = typeof ts === "number" ? ts : new Date(ts).getTime();
+    if (Number.isNaN(timestamp)) return t("archived:card.format.archived");
+    const days = Math.floor((Date.now() - timestamp) / 86400000);
     if (days === 0) return t("archived:card.format.archivedToday");
     if (days === 1) return t("archived:card.format.archivedYesterday");
     if (days < 30) return t("archived:card.format.archivedDaysAgo", { count: days });
     const locale = i18n.language === "hi" ? "hi-IN" : i18n.language === "mr" ? "mr-IN" : "en-IN";
-    return t("archived:card.format.archivedOn", { date: new Date(ts).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" }) });
+    return t("archived:card.format.archivedOn", { date: new Date(timestamp).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" }) });
   };
 
   return (

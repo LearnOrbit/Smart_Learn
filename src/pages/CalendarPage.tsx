@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import type { TFunction } from "i18next";
 import { motion, AnimatePresence } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import { loadPageNamespace } from "@/i18n";
@@ -35,6 +36,7 @@ interface CalendarEvent {
   time?: string;
   description?: string;
   subject?: string;
+  done?: boolean;
 }
 
 const STORAGE_KEY = "gc_calendar_events";
@@ -78,7 +80,7 @@ function QuickAddEvent({
   onClose: () => void;
   selectedDate: Date;
   onAdd: (e: Omit<CalendarEvent, "id">) => void;
-  t: (k: string, o?: object) => string;
+  t: TFunction;
   locale: string;
   formatPretty: (d: Date) => string;
 }) {
@@ -270,7 +272,7 @@ export default function CalendarPage() {
 
   const toggleEventDone = (id: string) => {
     const next = events.map((e) =>
-      e.id === id ? { ...e, done: !e.done } as any : e
+      e.id === id ? { ...e, done: !e.done } : e
     );
     setEvents(next);
     saveEvents(next);

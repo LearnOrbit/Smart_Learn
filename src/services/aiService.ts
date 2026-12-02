@@ -9,7 +9,7 @@
  * The backend never returns 5xx stack traces — friendly `detail`
  * strings come through `error.message` and are safe to show in toasts.
  */
-import { apiClient } from "@/integrations/api/client";
+import { apiClient, typedGet, typedPost, typedPostFormData } from "@/integrations/api/client";
 
 // ---- Types mirroring backend Pydantic schemas ----------------------------
 
@@ -179,13 +179,13 @@ export interface ExtractSourceResponse {
 
 export const aiService = {
   generateQA: (payload: GenerateQARequest) =>
-    apiClient.post<{ questions: GeneratedQA[] }>("/ai/generate-questions", payload),
+    typedPost<{ questions: GeneratedQA[] }>("/ai/generate-questions", payload),
 
   generateMCQ: (payload: GenerateMCQRequest) =>
-    apiClient.post<{ mcqs: GeneratedMCQ[] }>("/ai/generate-mcqs", payload),
+    typedPost<{ mcqs: GeneratedMCQ[] }>("/ai/generate-mcqs", payload),
 
   regenerate: (payload: RegenerateRequest) =>
-    apiClient.post<{ question?: GeneratedQA; mcq?: GeneratedMCQ }>(
+    typedPost<{ question?: GeneratedQA; mcq?: GeneratedMCQ }>(
       "/ai/regenerate-question",
       payload
     ),
@@ -193,30 +193,30 @@ export const aiService = {
   extractSource: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
-    return apiClient.postFormData<ExtractSourceResponse>("/ai/extract-source", fd);
+    return typedPostFormData<ExtractSourceResponse>("/ai/extract-source", fd);
   },
 
   saveAIQuestion: (payload: AIQuestionSavePayload) =>
-    apiClient.post<AIQuestionRow>("/ai/questions/save", payload),
+    typedPost<AIQuestionRow>("/ai/questions/save", payload),
 
   saveMCQ: (payload: MCQSavePayload) =>
-    apiClient.post<AIMCQRow>("/ai/mcqs/save", payload),
+    typedPost<AIMCQRow>("/ai/mcqs/save", payload),
 
   listAIQuestions: () =>
-    apiClient.get<{ questions: AIQuestionRow[] }>("/ai/questions"),
+    typedGet<{ questions: AIQuestionRow[] }>("/ai/questions"),
 
-  listMCQs: () => apiClient.get<{ mcqs: AIMCQRow[] }>("/ai/mcqs"),
+  listMCQs: () => typedGet<{ mcqs: AIMCQRow[] }>("/ai/mcqs"),
 
   deleteAIQuestion: (id: string) => apiClient.delete(`/ai/questions/${id}`),
 
   deleteMCQ: (id: string) => apiClient.delete(`/ai/mcqs/${id}`),
 
   createQuiz: (payload: CreateQuizRequest) =>
-    apiClient.post<QuizRow>("/quizzes", payload),
+    typedPost<QuizRow>("/quizzes", payload),
 
-  listQuizzes: () => apiClient.get<{ quizzes: QuizRow[] }>("/quizzes"),
+  listQuizzes: () => typedGet<{ quizzes: QuizRow[] }>("/quizzes"),
 
-  getQuiz: (id: string) => apiClient.get<QuizRow>(`/quizzes/${id}`),
+  getQuiz: (id: string) => typedGet<QuizRow>(`/quizzes/${id}`),
 
   // ---- student + teacher quick quiz (ephemeral, no DB write) ------------
 
@@ -227,5 +227,5 @@ export const aiService = {
     co_code?: string;
     co_description?: string;
     subject_id?: string;
-  }) => apiClient.post<{ mcqs: GeneratedMCQ[] }>("/ai/quick-quiz", payload),
+  }) => typedPost<{ mcqs: GeneratedMCQ[] }>("/ai/quick-quiz", payload),
 };

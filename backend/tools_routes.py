@@ -174,8 +174,19 @@ def _bounded_review(sentences: List[str], topic: str) -> str:
 
 
 from main import get_current_user
+from authz import require_faculty
 
 _user = get_current_user
+
+
+def _faculty_user(current_user: Dict[str, Any] = Depends(_user)) -> Dict[str, Any]:
+    """Purpose-based tool access: faculty/admin only.
+
+    ``wellness-support``, ``coding-assessment`` and similar student tools stay
+    available to every authenticated user, while staff-facing tools such as
+    ``workload`` and ``communication-draft`` require a faculty role.
+    """
+    return require_faculty(current_user)
 
 
 @router.post("/coding-assessment")
@@ -330,7 +341,7 @@ def timetable(payload: TimetableRequest, _: Dict[str, Any] = Depends(_user)):
 
 
 @router.post("/workload")
-def workload(payload: WorkloadRequest, _: Dict[str, Any] = Depends(_user)):
+def workload(payload: WorkloadRequest, _: Dict[str, Any] = Depends(_faculty_user)):
     faculty = payload.faculty or ["Faculty member"]
     courses = payload.courses or ["Course"]
     assignments = [{"faculty": faculty[index % len(faculty)], "course": course, "hours": max(1, payload.weekly_hours // max(1, len(courses)))} for index, course in enumerate(courses)]
@@ -338,7 +349,7 @@ def workload(payload: WorkloadRequest, _: Dict[str, Any] = Depends(_user)):
 
 
 @router.post("/communication-draft")
-def communication_draft(payload: CommunicationRequest, _: Dict[str, Any] = Depends(_user)):
+def communication_draft(payload: CommunicationRequest, _: Dict[str, Any] = Depends(_faculty_user)):
     points = "\n".join(f"- {point}" for point in payload.key_points) or "- Please review the attached details."
     return {"subject": payload.purpose, "body": f"Hello {payload.audience},\n\nI am writing regarding {payload.purpose}.\n\n{points}\n\nPlease reply with questions or required support.\n\nRegards,\nAcademic team", "tone": payload.tone}
 

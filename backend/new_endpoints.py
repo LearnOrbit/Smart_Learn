@@ -12,10 +12,16 @@ Provides:
 See main.py integration instructions at bottom of this file.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import List, Optional
+
+import authz
+from authz import (
+    assert_can_access_student,
+    require_faculty,
+)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -117,6 +123,11 @@ def create_les_snapshot_endpoint(app, get_db, get_current_user):
         from les_engine import save_les_snapshot
         from database import LESSnapshot
 
+        # Writing learning-efficiency data for a student is a faculty/admin
+        # action: faculty-only AND scoped to that student's records.
+        require_faculty(current_user)
+        assert_can_access_student(db, current_user, payload.student_id)
+
         snapshot = save_les_snapshot(
             db=db,
             student_id=payload.student_id,
@@ -160,6 +171,8 @@ def get_les_history_endpoint(app, get_db, get_current_user):
         from les_engine import get_les_history
         from database import LESSnapshot
 
+        assert_can_access_student(db, current_user, student_id)
+
         history = get_les_history(
             db=db,
             student_id=student_id,
@@ -192,6 +205,11 @@ def log_intervention_endpoint(app, get_db, get_current_user):
         """
         from les_engine import log_intervention
         from database import InterventionLog
+
+        # Logging an intervention is a faculty/admin action: faculty-only AND
+        # scoped to that student's records.
+        require_faculty(current_user)
+        assert_can_access_student(db, current_user, payload.student_id)
 
         log = log_intervention(
             db=db,
@@ -234,8 +252,7 @@ def retrain_endpoint(app, get_db, get_current_user):
         **Also triggered automatically by:**
         - Feedback loop when post-intervention improvement detected
         """
-        if current_user.get("role") != "teacher":
-            raise HTTPException(status_code=403, detail="Teachers only")
+        require_faculty(current_user)
 
         from les_engine import manual_retrain
         result = manual_retrain(db=db, triggered_by=current_user["id"])
@@ -270,6 +287,7 @@ def statistical_validation_endpoint(app, get_db, get_current_user):
         - Cohen's d > 0.3 → Practically meaningful effect (education)
         - CI narrow → Precise estimate; wide → uncertain estimate
         """
+        require_faculty(current_user)
         try:
             from statistical_validation import run_statistical_validation
             result = run_statistical_validation(db=db, subject_id=subject_id)
@@ -312,58 +330,10 @@ def model_status_endpoint(app, get_db, get_current_user):
         return evaluate_current_model(db=db)
 
 
-def get_analytics_students_endpoint(app, get_db, get_current_user):
-    """Registers GET /api/analytics/students"""
-    @app.get("/api/analytics/students")
-    def get_students(
-        db: Session = Depends(get_db),
-        current_user: dict = Depends(get_current_user),
-    ):
-        """
-        Get list of all students for LES Analytics dashboard.
-
-        **Access:** Teachers only
-
-        **Returns:**
-        - List of students with basic info:
-            - id: Student ID
-            - email: Student email
-            - name: Student name
-            - latest_les: Most recent LES score (if available)
-            - risk_level: Current risk level (if available)
-            - updated_at: When data was last updated
-        """
-        if current_user.get("role") != "teacher":
-            raise HTTPException(status_code=403, detail="Teachers only")
-
-        try:
-            from database import User, LESSnapshot
-
-            students = db.query(User).filter(User.role == "student").all()
-
-            result = []
-            for student in students:
-                # Get latest LES snapshot for this student
-                latest_les = (
-                    db.query(LESSnapshot)
-                    .filter(LESSnapshot.student_id == student.id)
-                    .order_by(LESSnapshot.created_at.desc())
-                    .first()
-                )
-
-                result.append({
-                    "id": student.id,
-                    "email": student.email,
-                    "name": student.name,
-                    "latest_les": round(latest_les.les, 2) if latest_les else None,
-                    "risk_level": latest_les.risk_level if latest_les else None,
-                    "updated_at": latest_les.created_at.isoformat() if latest_les else None,
-                })
-
-            return {"students": result, "count": len(result)}
-        except Exception as e:
-            raise HTTPException(
-                status_code=500, detail=f"Error fetching students: {str(e)}")
+# NOTE: `get_analytics_students_endpoint` (GET /api/analytics/students) was
+# removed here: main.py registers its own GET /api/analytics/students FIRST,
+# so this module's copy was never served.  See
+# test_sprint1_remainder.py::test_no_duplicate_routes.
 
 
 # ─────────────────────────────────────────────────────────────

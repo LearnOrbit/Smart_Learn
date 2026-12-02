@@ -1,6 +1,6 @@
 "use client";
 
-import { motion, HTMLMotionProps } from "framer-motion";
+import { motion, HTMLMotionProps, Variants } from "framer-motion";
 import { ReactNode, forwardRef } from "react";
 import { cn } from "@/lib/utils";
 
@@ -26,22 +26,22 @@ export const AnimatedCard = forwardRef<HTMLDivElement, AnimatedCardProps>(
     },
     ref
   ) => {
-    const baseVariants = {
+    const baseVariants: Record<string, Variants> = {
       default: {
         hidden: { opacity: 0, y: 20 },
-        visible: { opacity: 1, y: 0, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] } },
+        visible: { opacity: 1, y: 0, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] as [number, number, number, number] } },
       },
       elevated: {
         hidden: { opacity: 0, y: 20, scale: 0.98 },
-        visible: { opacity: 1, y: 0, scale: 1, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] } },
+        visible: { opacity: 1, y: 0, scale: 1, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] as [number, number, number, number] } },
       },
       outlined: {
         hidden: { opacity: 0, y: 20 },
-        visible: { opacity: 1, y: 0, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] } },
+        visible: { opacity: 1, y: 0, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] as [number, number, number, number] } },
       },
       interactive: {
         hidden: { opacity: 0, y: 20, scale: 0.98 },
-        visible: { opacity: 1, y: 0, scale: 1, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] } },
+        visible: { opacity: 1, y: 0, scale: 1, transition: { duration: 0.4, delay, ease: [0.4, 0, 0.2, 1] as [number, number, number, number] } },
         hover: { y: -4, scale: 1.01, boxShadow: "var(--shadow-xl)" },
         tap: { scale: 0.99 },
       },

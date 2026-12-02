@@ -55,10 +55,11 @@ dist-ssr/
 
 # ------------------------------------------------------------
 
-venv/
+venv*/
 .venv/
 env/
 backend/venv/
+backend/venv_win/
 backend/.venv/
 
 **pycache**/
@@ -196,3 +197,4 @@ dist/
 *.tmp
 *.temp
 EOF
+*.db

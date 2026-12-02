@@ -1006,13 +1006,13 @@ export default function StudentDashboard() {
                       </CardHeader>
                       <CardContent className="pt-4 px-5">
                         <ul className="space-y-3">
-                          {[{ topic: "Pipelining Hazards", pct: 40 }, { topic: "Addressing Modes", pct: 45 }].map((t) => (
-                            <li key={t.topic} className="text-sm flex flex-col gap-1 p-3 bg-white border border-rose-100 shadow-sm rounded-lg">
+                          {[{ topic: "Pipelining Hazards", pct: 40 }, { topic: "Addressing Modes", pct: 45 }].map((item) => (
+                            <li key={item.topic} className="text-sm flex flex-col gap-1 p-3 bg-white border border-rose-100 shadow-sm rounded-lg">
                               <div className="flex justify-between items-center text-slate-800 font-medium">
-                                <span>{t.topic}</span>
-                                <Badge variant="outline" className="text-rose-600 border-rose-200 bg-rose-50">{t.pct}{t("studentDashboard:analytics.mastery")}</Badge>
+                                <span>{item.topic}</span>
+                                <Badge variant="outline" className="text-rose-600 border-rose-200 bg-rose-50">{item.pct}{t("studentDashboard:analytics.mastery")}</Badge>
                               </div>
-                              <Progress value={t.pct} className="h-1.5 mt-2 bg-rose-100" />
+                              <Progress value={item.pct} className="h-1.5 mt-2 bg-rose-100" />
                             </li>
                           ))}
                         </ul>
@@ -1027,13 +1027,13 @@ export default function StudentDashboard() {
                       </CardHeader>
                       <CardContent className="pt-4 px-5">
                         <ul className="space-y-3">
-                          {[{ topic: "Cache Memory", pct: 88 }, { topic: "Instruction Sets", pct: 85 }].map((t) => (
-                            <li key={t.topic} className="text-sm flex flex-col gap-1 p-3 bg-white border border-emerald-100 shadow-sm rounded-lg">
+                          {[{ topic: "Cache Memory", pct: 88 }, { topic: "Instruction Sets", pct: 85 }].map((item) => (
+                            <li key={item.topic} className="text-sm flex flex-col gap-1 p-3 bg-white border border-emerald-100 shadow-sm rounded-lg">
                               <div className="flex justify-between items-center text-slate-800 font-medium">
-                                <span>{t.topic}</span>
-                                <Badge variant="outline" className="text-emerald-700 border-emerald-200 bg-emerald-50">{t.pct}{t("studentDashboard:analytics.mastery")}</Badge>
+                                <span>{item.topic}</span>
+                                <Badge variant="outline" className="text-emerald-700 border-emerald-200 bg-emerald-50">{item.pct}{t("studentDashboard:analytics.mastery")}</Badge>
                               </div>
-                              <Progress value={t.pct} className="h-1.5 mt-2 bg-emerald-100" />
+                              <Progress value={item.pct} className="h-1.5 mt-2 bg-emerald-100" />
                             </li>
                           ))}
                         </ul>

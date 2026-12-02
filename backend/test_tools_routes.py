@@ -7,6 +7,10 @@ def _user():
     return {"id": "local-user", "email": "student@example.com", "name": "Local Student", "role": "student"}
 
 
+def _teacher_user():
+    return {"id": "local-teacher", "email": "teacher@example.com", "name": "Local Teacher", "role": "teacher"}
+
+
 def test_academic_tools_are_protected_and_deterministic(client):
     response = client.post("/api/tools/coding-assessment", json={"code": "print('ok')", "tests": "assert True"})
     assert response.status_code == 401
@@ -674,8 +678,13 @@ def test_timetable_generation(client):
 
 
 def test_workload_balancing(client):
-    app.dependency_overrides[get_current_user] = _user
     payload = {"faculty": ["Prof. Smith", "Prof. Doe"], "courses": ["CS101", "CS102", "CS103"], "weekly_hours": 30}
+
+    # Students must not reach the faculty-only workload tool.
+    app.dependency_overrides[get_current_user] = _user
+    assert client.post("/api/tools/workload", json=payload).status_code == 403
+
+    app.dependency_overrides[get_current_user] = _teacher_user
     response = client.post("/api/tools/workload", json=payload)
     assert response.status_code == 200
     data = response.json()
@@ -684,8 +693,13 @@ def test_workload_balancing(client):
 
 
 def test_communication_draft(client):
-    app.dependency_overrides[get_current_user] = _user
     payload = {"purpose": "Assignment Deadline Extension", "audience": "students", "key_points": ["Grace period 24 hours", "Submit via portal"], "tone": "encouraging"}
+
+    # Staff communication drafts are faculty-only.
+    app.dependency_overrides[get_current_user] = _user
+    assert client.post("/api/tools/communication-draft", json=payload).status_code == 403
+
+    app.dependency_overrides[get_current_user] = _teacher_user
     response = client.post("/api/tools/communication-draft", json=payload)
     assert response.status_code == 200
     data = response.json()

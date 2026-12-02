@@ -77,6 +77,8 @@ def generate_mcq(
     count: int = 5,
     source_type: str = "topic",
     source_text: Optional[str] = None,
+    variation_seed: Optional[str] = None,
+    temperature: Optional[float] = None,
 ) -> List[dict]:
     if not (MIN_QUESTIONS_PER_REQUEST <= count <= MAX_QUESTIONS_PER_REQUEST):
         raise AIValidationError(
@@ -101,14 +103,17 @@ def generate_mcq(
         count=count,
         source_type=source_type,
         source_text=source_text,
+        variation_seed=variation_seed,
     )
 
-    raw = provider.generate_json(
-        system,
-        user,
-        json_schema=mcqPrompt.SCHEMA,
-        schema_name="mcq_questions",
-    )
+    gen_kwargs = {
+        "json_schema": mcqPrompt.SCHEMA,
+        "schema_name": "mcq_questions",
+    }
+    if temperature is not None:
+        gen_kwargs["temperature"] = temperature
+
+    raw = provider.generate_json(system, user, **gen_kwargs)
 
     try:
         parsed = _MCQResponse.model_validate(raw)
@@ -124,4 +129,17 @@ def generate_mcq(
             f"The AI returned {len(items)} MCQ(s) instead of the "
             f"{count} requested. Please try again."
         )
-    return items[:count]
+
+    # Drop near-duplicate questions within the batch so the learner never
+    # sees the same question twice, while preserving the original order.
+    unique_items: List[dict] = []
+    seen: set = set()
+    for item in items:
+        key = " ".join((item.get("question") or "").lower().split())
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        unique_items.append(item)
+
+    return unique_items[:count]

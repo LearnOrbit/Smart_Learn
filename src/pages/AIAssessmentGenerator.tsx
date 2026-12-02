@@ -51,7 +51,7 @@ import {
 } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
-import { apiClient } from "@/integrations/api/client";
+import { typedGet } from "@/integrations/api/client";
 import {
   aiService,
   GeneratedMCQ, GeneratedQA, AIMCQRow, AIQuestionRow, QuizRow,
@@ -78,11 +78,11 @@ function useSubjects() {
   return useQuery<Subject[]>({
     queryKey: ["subjects"],
     queryFn: async () => {
-      const { data, error } = await apiClient.get<any>("/subjects");
+      const { data, error } = await typedGet<Subject[] | { subjects?: Subject[] }>("/subjects");
       if (error) throw error;
       // Backend may return {subjects: [...]} or [...] — handle both
       if (Array.isArray(data)) return data;
-      if (data && Array.isArray((data as any).subjects)) return (data as any).subjects;
+      if (data && Array.isArray(data.subjects)) return data.subjects;
       return [];
     },
     staleTime: 60_000,
@@ -93,10 +93,10 @@ function useCourseOutcomes() {
   return useQuery<CourseOutcome[]>({
     queryKey: ["course-outcomes"],
     queryFn: async () => {
-      const { data, error } = await apiClient.get<any>("/course-outcomes");
+      const { data, error } = await typedGet<CourseOutcome[] | { outcomes?: CourseOutcome[] }>("/course-outcomes");
       if (error) throw error;
       if (Array.isArray(data)) return data;
-      if (data && Array.isArray((data as any).outcomes)) return (data as any).outcomes;
+      if (data && Array.isArray(data.outcomes)) return data.outcomes;
       return [];
     },
     staleTime: 60_000,
@@ -1086,7 +1086,7 @@ function QuizTab() {
               <div className="space-y-2">
                 {preview.questions.map((qq) => (
                   <div key={`${qq.position}-${qq.mcq.id}`} className="text-xs border-l-2 border-primary/30 pl-2">
-                    <p className="font-medium">{qq.position}. {qq.mcq.question}</p>
+                    <p className="font-medium">{qq.position}. {qq.mcq.question_text}</p>
                     <p className="text-muted-foreground">{t("aiGenerator:quizTab.answerLabel", { letter: qq.mcq.correct_answer, marks: qq.mcq.marks })}</p>
                   </div>
                 ))}

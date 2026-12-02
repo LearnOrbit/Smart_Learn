@@ -65,7 +65,15 @@ def _system_prompt(*, source_grounded: bool) -> str:
         "but never silly or obviously wrong. You never repeat the same "
         "option text across questions. Your explanations briefly justify "
         "the correct answer. You always return JSON that matches the "
-        "provided schema exactly."
+        "provided schema exactly. "
+        "Every question in the batch MUST be unique and distinct: never "
+        "ask the same fact twice, never reuse the same question stem, and "
+        "cover different sub-concepts, angles, or applications of the "
+        "topic. Avoid generic, textbook-cliché questions (for example "
+        "'What is X?' or 'Which of the following best describes X?') and "
+        "instead favour specific, varied prompts. Also treat each request "
+        "as brand new: do not reuse questions you may have produced for "
+        "the same topic before."
     )
     if source_grounded:
         base += (
@@ -86,6 +94,7 @@ def _user_prompt(
     count: int,
     source_type: str,
     source_text: Optional[str],
+    variation_seed: Optional[str] = None,
 ) -> str:
     co_line = f"Course outcome ({co_code}): {co_description}".strip()
     source_block = ""
@@ -95,6 +104,15 @@ def _user_prompt(
             f"\n\nSOURCE TEXT ({source_type}; use only this material):\n"
             f"\"\"\"\n{snippet}\n\"\"\""
         )
+    variation_block = ""
+    if variation_seed:
+        variation_block = (
+            f"\n\nVARIATION TOKEN: {variation_seed}. "
+            "Use this token only to guarantee that this batch explores a "
+            "different selection of sub-topics and question angles than any "
+            "other batch for the same topic. Do not mention the token in the "
+            "questions."
+        )
     return (
         f"Generate {count} multiple-choice questions.\n"
         f"Topic: {topic.strip()}\n"
@@ -103,7 +121,10 @@ def _user_prompt(
         f"Each MCQ is worth {marks} mark(s). Each must have exactly 4 "
         f"options labelled A, B, C, D and exactly one correct answer.\n"
         f"Vary the Bloom levels across the batch."
+        f"{variation_block}"
         f"{source_block}\n\n"
+        f"All {count} questions must be distinct from one another — no two "
+        f"questions may test the same point or share the same stem. "
         f"Return JSON of the form {{\"mcqs\": [...]}} where each item "
         f"matches the schema."
     )
@@ -119,6 +140,7 @@ def build_messages(
     count: int = 5,
     source_type: str = "topic",
     source_text: Optional[str] = None,
+    variation_seed: Optional[str] = None,
 ) -> Tuple[str, str]:
     if not topic or not topic.strip():
         raise ValueError("topic is required")
@@ -139,5 +161,6 @@ def build_messages(
             count=count,
             source_type=source_type,
             source_text=source_text,
+            variation_seed=variation_seed,
         ),
     )

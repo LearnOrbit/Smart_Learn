@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react"
+import type { TFunction } from "i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import { apiClient } from "@/integrations/api/client"
@@ -19,7 +20,7 @@ interface Announcement {
 }
 
 // ── Helpers ───────────────────────────────────────────────────
-function timeAgo(iso: string, t: (k: string, o?: object) => string, locale: string) {
+function timeAgo(iso: string, t: TFunction, locale: string) {
   const d = new Date(iso)
   const diff = Math.floor((Date.now() - d.getTime()) / 86400000)
   if (diff === 0) return t("announcements:card.timeAgo.today")

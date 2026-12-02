@@ -328,7 +328,7 @@ export default function LESAnalyticsDashboard() {
                         { key: "xgboost", r2: 0.87, active: false },
                         { key: "logistic", r2: 0.82, active: false },
                       ].map(m => (
-                        <div key={m.name} className={`flex items-center justify-between px-3 py-2 rounded-lg border text-xs ${m.active ? "bg-purple-50 dark:bg-purple-950/30 border-purple-200 dark:border-purple-800 font-semibold" : "bg-muted/40 border-border"}`}>
+                        <div key={m.key} className={`flex items-center justify-between px-3 py-2 rounded-lg border text-xs ${m.active ? "bg-purple-50 dark:bg-purple-950/30 border-purple-200 dark:border-purple-800 font-semibold" : "bg-muted/40 border-border"}`}>
                           <span className="flex items-center gap-2">
                             {m.active && <ChevronRight className="h-3.5 w-3.5 text-purple-600" />}
                             {t(`lesAnalytics:models.${m.key}`)}

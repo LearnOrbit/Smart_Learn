@@ -1,6 +1,29 @@
 // API client for calling the FastAPI backend
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000/api";
 
+/** Result of a typed request: the parsed payload or the failure. */
+export type ApiResult<T> = { data: T | null; error: Error | null };
+
+/**
+ * Typed wrappers around apiClient for callers that need a specific payload
+ * shape. They keep the untyped methods untouched so existing call sites
+ * continue to compile unchanged.
+ */
+export async function typedGet<T>(endpoint: string): Promise<ApiResult<T>> {
+  const { data, error } = await apiClient.get(endpoint);
+  return { data: data as T | null, error };
+}
+
+export async function typedPost<T>(endpoint: string, payload: unknown): Promise<ApiResult<T>> {
+  const { data, error } = await apiClient.post(endpoint, payload);
+  return { data: data as T | null, error };
+}
+
+export async function typedPostFormData<T>(endpoint: string, formData: FormData): Promise<ApiResult<T>> {
+  const { data, error } = await apiClient.postFormData(endpoint, formData);
+  return { data: data as T | null, error };
+}
+
 class APIClient {
   private baseUrl: string;
   private token: string | null = sessionStorage.getItem("auth_token");

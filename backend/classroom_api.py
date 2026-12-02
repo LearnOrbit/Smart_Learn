@@ -244,10 +244,18 @@ def list_my_classrooms(
 
 
 def _ensure_owner(classroom: Classroom, current_user: dict):
-    if classroom.teacher_id != current_user["id"]:
+    """Archive / unarchive / delete: only the OWNING teacher may act.
+
+    The caller must hold a faculty role AND be the classroom's owner;
+    admins never own classrooms, so they are denied by the ownership check
+    (per policy these actions belong to the class owner only).
+    """
+    import authz  # local import: avoids a module-load cycle
+
+    if not authz.is_faculty(current_user) or str(classroom.teacher_id) != str(current_user.get("id")):
         raise HTTPException(
             status_code=403,
-            detail="Only the class owner can perform this action.",
+            detail="Only the owning teacher can perform this action.",
         )
 
 

@@ -3,6 +3,19 @@ Pytest configuration and fixtures for testing
 This file is loaded before any tests run
 """
 
+import os
+
+# The environment MUST be configured before any project import:
+#   * database.py builds its engine from DATABASE_URL at import time,
+#   * auth.py decides production behaviour from ENVIRONMENT at import time,
+#   * main.py creates tables and seeds default users from ENVIRONMENT /
+#     SEED_DEFAULT_USERS at import time.
+# Setting these first guarantees tests never touch the real SQLite file and
+# never create predictable default accounts.
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["ENVIRONMENT"] = "test"
+os.environ["SEED_DEFAULT_USERS"] = "false"
+
 import database
 from fastapi.testclient import TestClient
 from main import app
@@ -10,21 +23,30 @@ from database import get_db
 from models import Base
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 import pytest
 import sys
-import os
 
-# Set environment to test BEFORE importing anything else
-os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    """Rate-limit buckets are process-global: isolate every test run."""
+    import authz
+    authz.reset_rate_limits()
+    yield
+    authz.reset_rate_limits()
 
 
 @pytest.fixture(scope="function")
 def test_db():
     """Create a fresh in-memory SQLite database for each test"""
     # Create fresh engine for each test
+    # StaticPool keeps a single connection so tables created here are visible
+    # to the worker threads that Starlette/FastAPI run endpoints on.
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
         echo=False
     )
 

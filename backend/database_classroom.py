@@ -1,25 +1,3 @@
-"""
-Classroom & ClassroomMember models.
-
-These slot into the same `Base` defined in `database.py` so that
-`Base.metadata.create_all` on first server start creates the tables
-automatically. No changes to `database.py` are required.
-
-Why a separate file?
-  - Keeps the original `database.py` untouched (preservation rule).
-  - Mirrors the `Classroom` interface already referenced by the draft
-    `Classroom_routes.py` so the existing draft routes (student/assignments,
-    student/announcements, classrooms/{id}/assignments, classrooms/{id}/announcements)
-    start working too as soon as the new router is registered.
-
-Schema notes:
-  - Both models use UUID-string primary keys (matching the existing
-    convention: `id = Column(String, default=lambda: str(uuid.uuid4()))`).
-  - `code` is unique-indexed for O(log n) lookups and to allow the
-    API to generate codes with a duplicate-rejection retry loop.
-  - `ClassroomMember` has a unique constraint on (classroom_id, student_id)
-    so `POST /join` is naturally idempotent.
-"""
 
 from sqlalchemy import (
     Column, String, Text, DateTime, ForeignKey,

@@ -213,6 +213,8 @@ def generate_mcqs(
             count=payload.count,
             source_type=payload.source_type,
             source_text=payload.source_text,
+            variation_seed=uuid.uuid4().hex,
+            temperature=0.85,
         )
 
     items = _run_provider(_do)
@@ -220,6 +222,151 @@ def generate_mcqs(
 
 
 # ============= quick quiz (student + teacher, no DB write) ================
+
+
+def _local_fallback_mcqs(topic: str, count: int, difficulty: str, co_code: str) -> list:
+    """Return distinct, topic-referencing MCQs when the AI provider is
+    unavailable, misconfigured, or rate-limited.
+
+    The previous fallback repeated a single templated question `count`
+    times, which made every offline quiz look identical. This builds a
+    pool of differently-angled questions about the topic and returns up
+    to `count` unique ones so the student never sees the same prompt
+    twice in a batch.
+    """
+    t = (topic or "this topic").strip()
+
+    templates = [
+        (
+            f"Which statement best defines the core idea of {t}?",
+            ["A term unrelated to the subject", f"The central concept of {t} and what it describes",
+             "A measurement unit only", "An obsolete idea with no current use"],
+            "B",
+            f"The core definition of {t} explains what it fundamentally represents.",
+        ),
+        (
+            f"What is the primary purpose of studying {t}?",
+            ["To memorise unrelated facts", "To replace all practical work",
+             f"To understand and apply the principles of {t}", "To avoid problem solving"],
+            "C",
+            f"{t} is studied so its principles can be understood and applied.",
+        ),
+        (
+            f"Which of these is a realistic real-world application of {t}?",
+            [f"Solving genuine problems that involve {t}", "Ignoring the underlying theory",
+             "Using random guesses instead of analysis", "Treating all cases as identical"],
+            "A",
+            f"Real applications of {t} involve applying its ideas to concrete problems.",
+        ),
+        (
+            f"Which common misconception about {t} should a student avoid?",
+            ["That it can be applied to new problems", "That it has underlying principles",
+             "That memorising definitions guarantees mastery", "That practice improves understanding"],
+            "C",
+            "Memorising alone rarely demonstrates true understanding of a topic.",
+        ),
+        (
+            f"When first analysing a problem involving {t}, which step is most appropriate?",
+            ["Identify the given information and the goal", "Guess the answer immediately",
+             "Skip the problem entirely", "Ignore the relevant principles"],
+            "A",
+            "Good problem solving starts by clarifying what is given and what is asked.",
+        ),
+        (
+            f"What is the best way to verify your work on a problem in {t}?",
+            ["Never check the result", "Check the result against the principles and units",
+             "Assume any answer is correct", "Copy an unrelated example"],
+            "B",
+            "Verifying against principles and units catches most mistakes.",
+        ),
+        (
+            f"Which factor most strongly influences the outcome of a process described by {t}?",
+            ["The colour of your notes", "The time of day",
+             "The key variables and conditions involved", "The number of pages read"],
+            "C",
+            "The governing variables and conditions determine the outcome.",
+        ),
+        (
+            f"Which statement correctly describes a key relationship within {t}?",
+            ["The concepts are entirely independent", "There are no relationships to learn",
+             f"The ideas in {t} build on and depend on one another", "Only one idea exists in {t}"],
+            "C",
+            f"Concepts in {t} typically build on related ideas.",
+        ),
+        (
+            f"Which of the following is LEAST associated with {t}?",
+            ["Its core principles", "Its practical applications",
+             "The assumptions it relies on", "A completely unrelated random detail"],
+            "D",
+            "Distractors that are unrelated to the topic are the least associated.",
+        ),
+        (
+            f"Which activity best demonstrates mastery of {t}?",
+            ["Reading the title repeatedly", "Explaining the idea and applying it to a new example",
+             "Avoiding all practice", "Memorising one sentence"],
+            "B",
+            "Explaining and applying a concept is the strongest evidence of mastery.",
+        ),
+        (
+            f"Which limitation or trade-off is often associated with {t}?",
+            ["It works perfectly in every case", "It has no limitations at all",
+             "It applies only under certain conditions", "It is always the fastest option"],
+            "C",
+            "Most methods work under specific conditions and have trade-offs.",
+        ),
+        (
+            f"How does {t} typically relate to the broader subject area?",
+            ["It is completely isolated", "It replaces the entire field",
+             "It connects to and supports other concepts in the field", "It has no connections"],
+            "C",
+            f"{t} is usually part of a larger web of related concepts.",
+        ),
+        (
+            f"Which sequence of steps is most reasonable when solving a {t} problem?",
+            ["Analyse, plan, solve, then review", "Guess, submit, and stop",
+             "Skip analysis and rush", "Ignore the question entirely"],
+            "A",
+            "A structured analyse–plan–solve–review approach is most effective.",
+        ),
+        (
+            f"Which type of evidence would best support a conclusion about {t}?",
+            ["A single unfounded opinion", "Random speculation",
+             "Reliable data and sound reasoning about {t}", "A popular rumour"],
+            "C",
+            "Conclusions are best supported by reliable data and reasoning.",
+        ),
+        (
+            f"Which example best shows {t} applied at an advanced level?",
+            ["Reciting a definition verbatim", "Skipping the difficult parts",
+             "Combining {t} with related ideas to solve a complex problem".replace("{t}", t),
+             "Avoiding the topic altogether"],
+            "C",
+            f"Advanced use of {t} combines it with related ideas to solve harder problems.",
+        ),
+    ]
+
+    result = []
+    idx = 0
+    while len(result) < count:
+        stem, options, correct, explanation = templates[idx % len(templates)]
+        question = stem
+        if idx >= len(templates):
+            question = f"{stem} (focus {idx // len(templates) + 1})"
+        result.append({
+            "question": question,
+            "option_a": options[0],
+            "option_b": options[1],
+            "option_c": options[2],
+            "option_d": options[3],
+            "correct_answer": correct,
+            "explanation": explanation,
+            "marks": 1,
+            "difficulty": difficulty,
+            "course_outcome_code": co_code or "CO1",
+            "source_type": "local-fallback",
+        })
+        idx += 1
+    return result[:count]
 
 
 @router.post("/ai/quick-quiz", response_model=schemas.AIGenerateMCQResponse)
@@ -257,6 +404,8 @@ def quick_quiz(
             count=payload.count,
             source_type="topic",
             source_text=None,
+            variation_seed=uuid.uuid4().hex,
+            temperature=0.95,
         )
 
     try:

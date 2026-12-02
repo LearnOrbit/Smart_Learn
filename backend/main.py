@@ -1,10 +1,13 @@
+import asyncio
+import json
 import logging
+import mimetypes
 # pyrefly: ignore [missing-import]
 from fastapi import FastAPI, Depends, HTTPException, status, Header, UploadFile, File as FastAPIFile, Form
 # pyrefly: ignore [missing-import]
 from fastapi.middleware.cors import CORSMiddleware
 # pyrefly: ignore [missing-import]
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 # pyrefly: ignore [missing-import]
 from sqlalchemy.orm import Session
 # pyrefly: ignore [missing-import]
@@ -56,7 +59,6 @@ try:
         retrain_endpoint,
         statistical_validation_endpoint,
         model_status_endpoint,
-        get_analytics_students_endpoint,
     )
     LES_AVAILABLE = True
 except ImportError as e:
@@ -71,9 +73,28 @@ except ImportError:
 from typing import Optional, Dict
 import os
 import uuid as uuid_mod
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+import authz
+from authz import (
+    require_roles,
+    require_admin,
+    require_faculty,
+    assert_can_access_student,
+    assert_can_manage_assignment,
+    assert_can_view_assignment,
+    assert_can_view_submission,
+    assert_can_grade_submission,
+    assert_can_manage_classroom,
+    assert_can_manage_subject,
+    scoped_student_ids,
+    visible_assignment_query,
+    check_rate_limit,
+    is_admin,
+    is_faculty,
+    is_student,
+)
 
 # Create all tables (only in production/development, not in tests)
 try:
@@ -87,6 +108,15 @@ except Exception as e:
 
 
 def _seed_default_users():
+    # OPT-IN ONLY: predictable default accounts are created exclusively when
+    # ENVIRONMENT is explicitly set to "development".  Tests, staging and
+    # production never seed.  SEED_DEFAULT_USERS=false additionally disables
+    # seeding (conftest.py sets both before importing this module).
+    _env = os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "")).strip().lower()
+    if _env != "development":
+        return
+    if os.getenv("SEED_DEFAULT_USERS", "true").lower() in {"0", "false", "no"}:
+        return
     db = SessionLocal()
     try:
         if db.query(User).count() == 0:
@@ -100,7 +130,7 @@ def _seed_default_users():
             db.add_all(defaults)
             db.commit()
             print(
-                "✓ Seeded default users (teacher@academiq.com / teacher123, student@academiq.com / student123)")
+                "Seeded default users (teacher@academiq.com / teacher123, student@academiq.com / student123)")
     except Exception as e:
         db.rollback()
         print(f"Warning: Could not seed default users: {e}")
@@ -113,7 +143,143 @@ _seed_default_users()
 app = FastAPI(
     title="Academic Process Automation API",
     description="FastAPI backend for hybrid AI-based academic system",
-    version="1.0.0"
+    version="1.0.0",
+    # API docs are a development convenience only: /docs, /redoc and
+    # /openapi.json are disabled unless ENVIRONMENT resolves to "development"
+    # so production never exposes the full route catalogue.
+    docs_url="/docs" if (
+        os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
+        == "development"
+    ) else None,
+    redoc_url="/redoc" if (
+        os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
+        == "development"
+    ) else None,
+    openapi_url="/openapi.json" if (
+        os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
+        == "development"
+    ) else None,
+)
+
+# ── Request guards for expensive endpoints ─────────────────────────────────
+# Registered BEFORE the CORS middleware (added below) so every guard response
+# (429/504) still carries CORS headers and stays readable in the browser.
+
+_GUARDED_PATH_PREFIXES = (
+    # (group name, path prefix, max calls per user per window)
+    ("tools", "/api/tools", 60),
+    ("chat", "/api/chat", 20),
+    ("study-material", "/api/study-material", 15),
+    ("flashcards", "/api/flashcards", 15),
+    ("re-evaluate", "/api/re-evaluate", 10),
+    ("extract-text", "/api/extract-text", 20),
+)
+_GUARDED_WINDOW_SECONDS = 60.0
+
+
+class _RequestGuardsMiddleware:
+    """Per-user rate limit (``authz.check_rate_limit``) + hard request timeout.
+
+    Guards only the path prefixes in ``_GUARDED_PATH_PREFIXES``:
+    ``/api/tools/*``, ``/api/chat``, ``/api/study-material``,
+    ``/api/flashcards``, ``/api/re-evaluate*`` and ``/api/extract-text/*``.
+
+    The timeout is read per request from ``REQUEST_TIMEOUT_SECONDS``
+    (default 30s, ``<= 0`` disables it) so it can be tuned at runtime.
+    """
+
+    def __init__(self, app, groups=_GUARDED_PATH_PREFIXES,
+                 window_seconds=_GUARDED_WINDOW_SECONDS):
+        self.app = app
+        self.groups = groups
+        self.window_seconds = window_seconds
+
+    def _match(self, path: str):
+        for name, prefix, max_calls in self.groups:
+            if path == prefix or path.startswith(prefix + "/") or path.startswith(prefix + "-"):
+                return name, max_calls
+        return None
+
+    @staticmethod
+    def _token_subject(scope) -> Optional[str]:
+        """Return the JWT ``sub`` (user id) when a valid bearer token exists."""
+        for raw_key, raw_value in scope.get("headers") or []:
+            if raw_key.lower() == b"authorization":
+                parts = raw_value.decode("latin-1").split()
+                if len(parts) == 2 and parts[0].lower() == "bearer":
+                    payload = decode_access_token(parts[1])
+                    if payload and payload.get("sub"):
+                        return str(payload["sub"])
+        return None
+
+    @staticmethod
+    def _timeout_seconds() -> float:
+        try:
+            value = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30"))
+        except (TypeError, ValueError):
+            return 30.0
+        return value if value > 0 else 0.0
+
+    @staticmethod
+    async def _send_json(send, status_code: int, detail: str) -> None:
+        body = json.dumps({"detail": detail}).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        matched = self._match(scope.get("path", ""))
+        if matched is None:
+            await self.app(scope, receive, send)
+            return
+        group, max_calls = matched
+
+        # 1) Per-user rate limit.  Anonymous or invalid tokens fall through to
+        #    the route's authentication dependency, which rejects them (401),
+        #    so unauthenticated callers are never throttled into false 429s.
+        subject = self._token_subject(scope)
+        if subject:
+            try:
+                authz.check_rate_limit(
+                    f"{group}:{subject}", max_calls, self.window_seconds)
+            except HTTPException as exc:
+                await self._send_json(send, exc.status_code, str(exc.detail))
+                return
+
+        # 2) Hard timeout so a hung AI/OCR/evaluation call cannot pin a worker.
+        started = False
+
+        async def _guarded_send(message):
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        timeout = self._timeout_seconds()
+        try:
+            if timeout > 0:
+                await asyncio.wait_for(
+                    self.app(scope, receive, _guarded_send), timeout)
+            else:
+                await self.app(scope, receive, _guarded_send)
+        except (asyncio.TimeoutError, TimeoutError):
+            if not started:
+                await self._send_json(send, 504, "Request timed out")
+
+
+app.add_middleware(
+    _RequestGuardsMiddleware,
+    groups=_GUARDED_PATH_PREFIXES,
+    window_seconds=_GUARDED_WINDOW_SECONDS,
 )
 
 # Add CORS middleware
@@ -122,11 +288,13 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:8080",
         "http://localhost:8081",
+        "http://localhost:8082",
         "http://localhost:3000",
         "http://localhost:5173",
         "http://localhost:5174",
         "http://127.0.0.1:8080",
         "http://127.0.0.1:8081",
+        "http://127.0.0.1:8082",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5174",
@@ -136,10 +304,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Uploads directory for submission images
+# Uploads directory for submission images.
+# SECURITY: the old `app.mount("/uploads", StaticFiles(...))` was removed —
+# files on disk are never served directly.  Downloads must go through
+# GET /api/files/{kind}/{file_id}, which authenticates and authorizes every
+# request (see the authorized-file-download endpoints further below).
 UPLOADS_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOADS_DIR, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
 
 # Helper function to get current user
 
@@ -168,11 +339,10 @@ def get_current_user(authorization: Optional[str] = Header(None), db: Session = 
             detail="Invalid token"
         )
 
-    # SECURITY: Validate token expiration
+    # SECURITY: Validate token expiration (timezone-aware)
     if "exp" in payload:
-        from datetime import datetime
-        exp_time = datetime.utcfromtimestamp(payload["exp"])
-        if exp_time < datetime.utcnow():
+        exp_time = datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
+        if exp_time < datetime.now(timezone.utc):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Token expired"
@@ -220,11 +390,10 @@ def get_current_user_optional(authorization: Optional[str] = Header(None), db: S
         if not payload:
             return None
 
-        # Check expiration
+        # Check expiration (timezone-aware)
         if "exp" in payload:
-            from datetime import datetime
-            exp_time = datetime.utcfromtimestamp(payload["exp"])
-            if exp_time < datetime.utcnow():
+            exp_time = datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
+            if exp_time < datetime.now(timezone.utc):
                 return None
 
         user_id = payload.get("sub")
@@ -262,7 +431,20 @@ app.include_router(ai_generator_router, prefix="/api")
 
 @app.post("/auth/signup", response_model=schemas.TokenResponse, status_code=status.HTTP_201_CREATED)
 def signup(user_data: schemas.UserSignUp, db: Session = Depends(get_db)):
-    """Register a new user (student or teacher)"""
+    """Register a new user (student or teacher).
+
+    SECURITY: public self-registration must never be able to grant the
+    ``admin`` role.  Administrator accounts are provisioned out-of-band.
+    """
+    check_rate_limit(f"signup:{user_data.email.lower()}", 5, 60 * 15)
+
+    requested_role = (user_data.role or "student").lower()
+    if requested_role not in {"student", "teacher"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Self-registration is only available for student or teacher accounts",
+        )
+
     # Check if email already exists
     existing_user = db.query(User).filter(
         User.email == user_data.email).first()
@@ -278,8 +460,7 @@ def signup(user_data: schemas.UserSignUp, db: Session = Depends(get_db)):
         email=user_data.email,
         password_hash=hashed_password,
         name=user_data.name,
-        role=user_data.role if user_data.role in [
-            "student", "teacher", "admin"] else "student"
+        role=requested_role,
     )
     db.add(db_user)
     db.commit()
@@ -298,6 +479,7 @@ def signup(user_data: schemas.UserSignUp, db: Session = Depends(get_db)):
 @app.post("/auth/login", response_model=schemas.TokenResponse)
 def login(credentials: schemas.UserLogin, db: Session = Depends(get_db)):
     """Login user with email and password"""
+    check_rate_limit(f"login:{credentials.email.lower()}", 20, 5 * 60)
     user = db.query(User).filter(User.email == credentials.email).first()
 
     if not user or not verify_password(credentials.password, user.password_hash):
@@ -325,8 +507,9 @@ def get_current_user_info(current_user: dict = Depends(get_current_user)):
 
 
 @app.post("/students/", response_model=schemas.StudentResponse, status_code=status.HTTP_201_CREATED)
-def create_student(student: schemas.StudentCreate, db: Session = Depends(get_db)):
-    """Create a new student"""
+def create_student(student: schemas.StudentCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new student (admin only)."""
+    require_admin(current_user)
     db_student = db.query(Student).filter(
         Student.email == student.email).first()
     if db_student:
@@ -342,15 +525,17 @@ def create_student(student: schemas.StudentCreate, db: Session = Depends(get_db)
 
 
 @app.get("/students/", response_model=list[schemas.StudentResponse])
-def list_students(skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List all students with pagination"""
+def list_students(skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List all students with pagination (admin only)."""
+    require_admin(current_user)
     students = db.query(Student).offset(skip).limit(limit).all()
     return students
 
 
 @app.get("/students/{student_id}", response_model=schemas.StudentWithCourses)
-def get_student(student_id: int, db: Session = Depends(get_db)):
-    """Get student details with enrolled courses"""
+def get_student(student_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get student details with enrolled courses (admin only)."""
+    require_admin(current_user)
     student = db.query(Student).filter(Student.id == student_id).first()
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -358,8 +543,9 @@ def get_student(student_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/students/{student_id}", response_model=schemas.StudentResponse)
-def update_student(student_id: int, student: schemas.StudentUpdate, db: Session = Depends(get_db)):
-    """Update student information"""
+def update_student(student_id: int, student: schemas.StudentUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update student information (admin only)."""
+    require_admin(current_user)
     db_student = db.query(Student).filter(Student.id == student_id).first()
     if not db_student:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -374,8 +560,9 @@ def update_student(student_id: int, student: schemas.StudentUpdate, db: Session 
 
 
 @app.delete("/students/{student_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_student(student_id: int, db: Session = Depends(get_db)):
-    """Delete a student"""
+def delete_student(student_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a student (admin only)."""
+    require_admin(current_user)
     db_student = db.query(Student).filter(Student.id == student_id).first()
     if not db_student:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -386,8 +573,9 @@ def delete_student(student_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/courses/", response_model=schemas.CourseResponse, status_code=status.HTTP_201_CREATED)
-def create_course(course: schemas.CourseCreate, db: Session = Depends(get_db)):
-    """Create a new course"""
+def create_course(course: schemas.CourseCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new course (admin only)."""
+    require_admin(current_user)
     db_course = db.query(Course).filter(Course.code == course.code).first()
     if db_course:
         raise HTTPException(
@@ -402,15 +590,17 @@ def create_course(course: schemas.CourseCreate, db: Session = Depends(get_db)):
 
 
 @app.get("/courses/", response_model=list[schemas.CourseResponse])
-def list_courses(skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List all courses"""
+def list_courses(skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List all courses (faculty/admin)."""
+    require_faculty(current_user)
     courses = db.query(Course).offset(skip).limit(limit).all()
     return courses
 
 
 @app.get("/courses/{course_id}", response_model=schemas.CourseWithOutcomes)
-def get_course(course_id: int, db: Session = Depends(get_db)):
-    """Get course with outcomes and assessments"""
+def get_course(course_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get course with outcomes and assessments (faculty/admin)."""
+    require_faculty(current_user)
     course = db.query(Course).filter(Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -418,8 +608,9 @@ def get_course(course_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/courses/{course_id}", response_model=schemas.CourseResponse)
-def update_course(course_id: int, course: schemas.CourseUpdate, db: Session = Depends(get_db)):
-    """Update course information"""
+def update_course(course_id: int, course: schemas.CourseUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update course information (admin only)."""
+    require_admin(current_user)
     db_course = db.query(Course).filter(Course.id == course_id).first()
     if not db_course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -434,8 +625,9 @@ def update_course(course_id: int, course: schemas.CourseUpdate, db: Session = De
 
 
 @app.delete("/courses/{course_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_course(course_id: int, db: Session = Depends(get_db)):
-    """Delete a course"""
+def delete_course(course_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a course (admin only)."""
+    require_admin(current_user)
     db_course = db.query(Course).filter(Course.id == course_id).first()
     if not db_course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -444,8 +636,9 @@ def delete_course(course_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/courses/{course_id}/enroll/{student_id}", status_code=status.HTTP_200_OK)
-def enroll_student(course_id: int, student_id: int, db: Session = Depends(get_db)):
-    """Enroll a student in a course"""
+def enroll_student(course_id: int, student_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Enroll a student in a course (admin only)."""
+    require_admin(current_user)
     course = db.query(Course).filter(Course.id == course_id).first()
     student = db.query(Student).filter(Student.id == student_id).first()
 
@@ -465,8 +658,9 @@ def enroll_student(course_id: int, student_id: int, db: Session = Depends(get_db
 
 
 @app.post("/program-outcomes/", response_model=schemas.ProgramOutcomeResponse, status_code=status.HTTP_201_CREATED)
-def create_program_outcome(po: schemas.ProgramOutcomeCreate, db: Session = Depends(get_db)):
-    """Create a new program outcome"""
+def create_program_outcome(po: schemas.ProgramOutcomeCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new program outcome (admin only)."""
+    require_admin(current_user)
     db_po = db.query(ProgramOutcome).filter(
         ProgramOutcome.code == po.code).first()
     if db_po:
@@ -481,15 +675,17 @@ def create_program_outcome(po: schemas.ProgramOutcomeCreate, db: Session = Depen
 
 
 @app.get("/program-outcomes/", response_model=list[schemas.ProgramOutcomeResponse])
-def list_program_outcomes(skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List all program outcomes"""
+def list_program_outcomes(skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List all program outcomes (faculty/admin)."""
+    require_faculty(current_user)
     outcomes = db.query(ProgramOutcome).offset(skip).limit(limit).all()
     return outcomes
 
 
 @app.get("/program-outcomes/{po_id}", response_model=schemas.ProgramOutcomeResponse)
-def get_program_outcome(po_id: int, db: Session = Depends(get_db)):
-    """Get a program outcome"""
+def get_program_outcome(po_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get a program outcome (faculty/admin)."""
+    require_faculty(current_user)
     outcome = db.query(ProgramOutcome).filter(
         ProgramOutcome.id == po_id).first()
     if not outcome:
@@ -499,8 +695,9 @@ def get_program_outcome(po_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/program-outcomes/{po_id}", response_model=schemas.ProgramOutcomeResponse)
-def update_program_outcome(po_id: int, po: schemas.ProgramOutcomeUpdate, db: Session = Depends(get_db)):
-    """Update a program outcome"""
+def update_program_outcome(po_id: int, po: schemas.ProgramOutcomeUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update a program outcome (admin only)."""
+    require_admin(current_user)
     db_po = db.query(ProgramOutcome).filter(ProgramOutcome.id == po_id).first()
     if not db_po:
         raise HTTPException(
@@ -516,8 +713,9 @@ def update_program_outcome(po_id: int, po: schemas.ProgramOutcomeUpdate, db: Ses
 
 
 @app.delete("/program-outcomes/{po_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_program_outcome(po_id: int, db: Session = Depends(get_db)):
-    """Delete a program outcome"""
+def delete_program_outcome(po_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a program outcome (admin only)."""
+    require_admin(current_user)
     db_po = db.query(ProgramOutcome).filter(ProgramOutcome.id == po_id).first()
     if not db_po:
         raise HTTPException(
@@ -529,8 +727,9 @@ def delete_program_outcome(po_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/course-outcomes/", response_model=schemas.CourseOutcomeResponse, status_code=status.HTTP_201_CREATED)
-def create_course_outcome(co: schemas.CourseOutcomeCreate, db: Session = Depends(get_db)):
-    """Create a new course outcome"""
+def create_course_outcome(co: schemas.CourseOutcomeCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new course outcome (admin only)."""
+    require_admin(current_user)
     course = db.query(Course).filter(Course.id == co.course_id).first()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -543,8 +742,9 @@ def create_course_outcome(co: schemas.CourseOutcomeCreate, db: Session = Depends
 
 
 @app.get("/course-outcomes/", response_model=list[schemas.CourseOutcomeResponse])
-def list_course_outcomes(course_id: int = None, skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List course outcomes"""
+def list_course_outcomes(course_id: int = None, skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List course outcomes (faculty/admin)."""
+    require_faculty(current_user)
     query = db.query(CourseOutcome)
     if course_id:
         query = query.filter(CourseOutcome.course_id == course_id)
@@ -553,8 +753,9 @@ def list_course_outcomes(course_id: int = None, skip: int = 0, limit: int = 10, 
 
 
 @app.get("/course-outcomes/{co_id}", response_model=schemas.CourseOutcomeResponse)
-def get_course_outcome(co_id: int, db: Session = Depends(get_db)):
-    """Get a course outcome"""
+def get_course_outcome(co_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get a course outcome (faculty/admin)."""
+    require_faculty(current_user)
     outcome = db.query(CourseOutcome).filter(CourseOutcome.id == co_id).first()
     if not outcome:
         raise HTTPException(status_code=404, detail="Course outcome not found")
@@ -562,8 +763,9 @@ def get_course_outcome(co_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/course-outcomes/{co_id}", response_model=schemas.CourseOutcomeResponse)
-def update_course_outcome(co_id: int, co: schemas.CourseOutcomeUpdate, db: Session = Depends(get_db)):
-    """Update a course outcome"""
+def update_course_outcome(co_id: int, co: schemas.CourseOutcomeUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update a course outcome (admin only)."""
+    require_admin(current_user)
     db_co = db.query(CourseOutcome).filter(CourseOutcome.id == co_id).first()
     if not db_co:
         raise HTTPException(status_code=404, detail="Course outcome not found")
@@ -578,8 +780,9 @@ def update_course_outcome(co_id: int, co: schemas.CourseOutcomeUpdate, db: Sessi
 
 
 @app.delete("/course-outcomes/{co_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_course_outcome(co_id: int, db: Session = Depends(get_db)):
-    """Delete a course outcome"""
+def delete_course_outcome(co_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a course outcome (admin only)."""
+    require_admin(current_user)
     db_co = db.query(CourseOutcome).filter(CourseOutcome.id == co_id).first()
     if not db_co:
         raise HTTPException(status_code=404, detail="Course outcome not found")
@@ -590,8 +793,9 @@ def delete_course_outcome(co_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/co-po-mappings/", response_model=schemas.COPOMappingResponse, status_code=status.HTTP_201_CREATED)
-def create_mapping(mapping: schemas.COPOMappingCreate, db: Session = Depends(get_db)):
-    """Create CO-PO mapping"""
+def create_mapping(mapping: schemas.COPOMappingCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create CO-PO mapping (admin only)."""
+    require_admin(current_user)
     co = db.query(CourseOutcome).filter(
         CourseOutcome.id == mapping.course_outcome_id).first()
     po = db.query(ProgramOutcome).filter(
@@ -611,15 +815,17 @@ def create_mapping(mapping: schemas.COPOMappingCreate, db: Session = Depends(get
 
 
 @app.get("/co-po-mappings/", response_model=list[schemas.COPOMappingResponse])
-def list_mappings(skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List all CO-PO mappings"""
+def list_mappings(skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List all CO-PO mappings (faculty/admin)."""
+    require_faculty(current_user)
     mappings = db.query(COPOMapping).offset(skip).limit(limit).all()
     return mappings
 
 
 @app.get("/co-po-mappings/{mapping_id}", response_model=schemas.COPOMappingWithDetails)
-def get_mapping(mapping_id: int, db: Session = Depends(get_db)):
-    """Get a CO-PO mapping with details"""
+def get_mapping(mapping_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get a CO-PO mapping with details (faculty/admin)."""
+    require_faculty(current_user)
     mapping = db.query(COPOMapping).filter(
         COPOMapping.id == mapping_id).first()
     if not mapping:
@@ -628,8 +834,9 @@ def get_mapping(mapping_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/co-po-mappings/{mapping_id}", response_model=schemas.COPOMappingResponse)
-def update_mapping(mapping_id: int, mapping: schemas.COPOMappingUpdate, db: Session = Depends(get_db)):
-    """Update a CO-PO mapping"""
+def update_mapping(mapping_id: int, mapping: schemas.COPOMappingUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update a CO-PO mapping (admin only)."""
+    require_admin(current_user)
     db_mapping = db.query(COPOMapping).filter(
         COPOMapping.id == mapping_id).first()
     if not db_mapping:
@@ -645,8 +852,9 @@ def update_mapping(mapping_id: int, mapping: schemas.COPOMappingUpdate, db: Sess
 
 
 @app.delete("/co-po-mappings/{mapping_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_mapping(mapping_id: int, db: Session = Depends(get_db)):
-    """Delete a CO-PO mapping"""
+def delete_mapping(mapping_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a CO-PO mapping (admin only)."""
+    require_admin(current_user)
     db_mapping = db.query(COPOMapping).filter(
         COPOMapping.id == mapping_id).first()
     if not db_mapping:
@@ -658,8 +866,9 @@ def delete_mapping(mapping_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/assessments/", response_model=schemas.AssessmentResponse, status_code=status.HTTP_201_CREATED)
-def create_assessment(assessment: schemas.AssessmentCreate, db: Session = Depends(get_db)):
-    """Create a new assessment"""
+def create_assessment(assessment: schemas.AssessmentCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new assessment (admin only)."""
+    require_admin(current_user)
     course = db.query(Course).filter(Course.id == assessment.course_id).first()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -672,8 +881,9 @@ def create_assessment(assessment: schemas.AssessmentCreate, db: Session = Depend
 
 
 @app.get("/assessments/", response_model=list[schemas.AssessmentResponse])
-def list_assessments(course_id: int = None, skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List assessments"""
+def list_assessments(course_id: int = None, skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List assessments (faculty/admin)."""
+    require_faculty(current_user)
     query = db.query(Assessment)
     if course_id:
         query = query.filter(Assessment.course_id == course_id)
@@ -682,8 +892,9 @@ def list_assessments(course_id: int = None, skip: int = 0, limit: int = 10, db: 
 
 
 @app.get("/assessments/{assessment_id}", response_model=schemas.AssessmentWithSubmissions)
-def get_assessment(assessment_id: int, db: Session = Depends(get_db)):
-    """Get assessment with submissions"""
+def get_assessment(assessment_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get assessment with submissions (faculty/admin)."""
+    require_faculty(current_user)
     assessment = db.query(Assessment).filter(
         Assessment.id == assessment_id).first()
     if not assessment:
@@ -692,8 +903,9 @@ def get_assessment(assessment_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/assessments/{assessment_id}", response_model=schemas.AssessmentResponse)
-def update_assessment(assessment_id: int, assessment: schemas.AssessmentUpdate, db: Session = Depends(get_db)):
-    """Update an assessment"""
+def update_assessment(assessment_id: int, assessment: schemas.AssessmentUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update an assessment (admin only)."""
+    require_admin(current_user)
     db_assessment = db.query(Assessment).filter(
         Assessment.id == assessment_id).first()
     if not db_assessment:
@@ -709,8 +921,9 @@ def update_assessment(assessment_id: int, assessment: schemas.AssessmentUpdate, 
 
 
 @app.delete("/assessments/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_assessment(assessment_id: int, db: Session = Depends(get_db)):
-    """Delete an assessment"""
+def delete_assessment(assessment_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete an assessment (admin only)."""
+    require_admin(current_user)
     db_assessment = db.query(Assessment).filter(
         Assessment.id == assessment_id).first()
     if not db_assessment:
@@ -722,8 +935,9 @@ def delete_assessment(assessment_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/submissions/", response_model=schemas.SubmissionResponse, status_code=status.HTTP_201_CREATED)
-def create_submission(submission: schemas.SubmissionCreate, db: Session = Depends(get_db)):
-    """Create a new submission"""
+def create_submission(submission: schemas.SubmissionCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new submission (admin only; student submissions use /api/submissions)."""
+    require_admin(current_user)
     assessment = db.query(Assessment).filter(
         Assessment.id == submission.assessment_id).first()
     student = db.query(Student).filter(
@@ -742,8 +956,9 @@ def create_submission(submission: schemas.SubmissionCreate, db: Session = Depend
 
 
 @app.get("/submissions/", response_model=list[schemas.SubmissionResponse])
-def list_submissions(assessment_id: int = None, student_id: int = None, skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List submissions with filtering"""
+def list_submissions(assessment_id: int = None, student_id: int = None, skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List submissions with filtering (faculty/admin)."""
+    require_faculty(current_user)
     query = db.query(Submission)
     if assessment_id:
         query = query.filter(Submission.assessment_id == assessment_id)
@@ -754,8 +969,9 @@ def list_submissions(assessment_id: int = None, student_id: int = None, skip: in
 
 
 @app.get("/submissions/{submission_id}", response_model=schemas.SubmissionWithResult)
-def get_submission(submission_id: int, db: Session = Depends(get_db)):
-    """Get submission with result"""
+def get_submission(submission_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get submission with result (faculty/admin)."""
+    require_faculty(current_user)
     submission = db.query(Submission).filter(
         Submission.id == submission_id).first()
     if not submission:
@@ -764,8 +980,9 @@ def get_submission(submission_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/submissions/{submission_id}", response_model=schemas.SubmissionResponse)
-def update_submission(submission_id: int, submission: schemas.SubmissionUpdate, db: Session = Depends(get_db)):
-    """Update a submission"""
+def update_submission(submission_id: int, submission: schemas.SubmissionUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update a submission (admin only)."""
+    require_admin(current_user)
     db_submission = db.query(Submission).filter(
         Submission.id == submission_id).first()
     if not db_submission:
@@ -781,8 +998,9 @@ def update_submission(submission_id: int, submission: schemas.SubmissionUpdate, 
 
 
 @app.delete("/submissions/{submission_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_submission(submission_id: int, db: Session = Depends(get_db)):
-    """Delete a submission"""
+def delete_submission(submission_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a submission (admin only)."""
+    require_admin(current_user)
     db_submission = db.query(Submission).filter(
         Submission.id == submission_id).first()
     if not db_submission:
@@ -794,8 +1012,9 @@ def delete_submission(submission_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/results/", response_model=schemas.ResultResponse, status_code=status.HTTP_201_CREATED)
-def create_result(result: schemas.ResultCreate, db: Session = Depends(get_db)):
-    """Create a new result"""
+def create_result(result: schemas.ResultCreate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create a new result (admin only)."""
+    require_admin(current_user)
     submission = db.query(Submission).filter(
         Submission.id == result.submission_id).first()
     if not submission:
@@ -815,15 +1034,17 @@ def create_result(result: schemas.ResultCreate, db: Session = Depends(get_db)):
 
 
 @app.get("/results/", response_model=list[schemas.ResultResponse])
-def list_results(skip: int = 0, limit: int = 10, db: Session = Depends(get_db)):
-    """List all results"""
+def list_results(skip: int = 0, limit: int = 10, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """List all results (faculty/admin)."""
+    require_faculty(current_user)
     results = db.query(Result).offset(skip).limit(limit).all()
     return results
 
 
 @app.get("/results/{result_id}", response_model=schemas.ResultWithSubmission)
-def get_result(result_id: int, db: Session = Depends(get_db)):
-    """Get a result with submission details"""
+def get_result(result_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get a result with submission details (faculty/admin)."""
+    require_faculty(current_user)
     result = db.query(Result).filter(Result.id == result_id).first()
     if not result:
         raise HTTPException(status_code=404, detail="Result not found")
@@ -831,8 +1052,9 @@ def get_result(result_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/results/{result_id}", response_model=schemas.ResultResponse)
-def update_result(result_id: int, result: schemas.ResultUpdate, db: Session = Depends(get_db)):
-    """Update a result (grading)"""
+def update_result(result_id: int, result: schemas.ResultUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Update a result (admin only)."""
+    require_admin(current_user)
     db_result = db.query(Result).filter(Result.id == result_id).first()
     if not db_result:
         raise HTTPException(status_code=404, detail="Result not found")
@@ -847,8 +1069,9 @@ def update_result(result_id: int, result: schemas.ResultUpdate, db: Session = De
 
 
 @app.delete("/results/{result_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_result(result_id: int, db: Session = Depends(get_db)):
-    """Delete a result"""
+def delete_result(result_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Delete a result (admin only)."""
+    require_admin(current_user)
     db_result = db.query(Result).filter(Result.id == result_id).first()
     if not db_result:
         raise HTTPException(status_code=404, detail="Result not found")
@@ -863,12 +1086,13 @@ def list_student_users(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """List all students with their performance data. Teachers only."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can view student list")
+    """List students in the caller's authorized academic scope."""
+    require_faculty(current_user)
 
     students = db.query(User).filter(User.role == "student").all()
+    allowed_ids = scoped_student_ids(db, current_user)
+    if allowed_ids is not None:
+        students = [s for s in students if str(s.id) in allowed_ids]
     result = []
     for s in students:
         perf = db.query(StudentPerformance).filter(
@@ -890,10 +1114,8 @@ def delete_student_user(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Delete a student and all their related data. Teachers only."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can delete students")
+    """Delete a student and all their related data (admin only)."""
+    require_admin(current_user)
 
     student = db.query(User).filter(
         User.id == student_id, User.role == "student").first()
@@ -916,10 +1138,9 @@ def upsert_student_performance(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Create or update performance metrics for a student. Teachers only."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can enter student marks")
+    """Create or update performance metrics for a student (faculty scope)."""
+    require_faculty(current_user)
+    assert_can_access_student(db, current_user, data.student_id)
 
     # Verify the student exists
     student = db.query(User).filter(
@@ -973,10 +1194,8 @@ def get_student_performance(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Get performance data for a specific student."""
-    if current_user.get("role") == "student" and current_user["id"] != student_id:
-        raise HTTPException(
-            status_code=403, detail="Cannot view other students' data")
+    """Get performance data for a specific student (ownership/scope enforced)."""
+    assert_can_access_student(db, current_user, student_id)
 
     perf = db.query(StudentPerformance).filter(
         StudentPerformance.student_id == student_id
@@ -1018,13 +1237,9 @@ def generate_student_analytics(
         raise HTTPException(
             status_code=503, detail="Analytics service unavailable")
 
-    # Authorization check
-    if current_user.get("role") == "student" and current_user["id"] != request.student_id:
-        raise HTTPException(
-            status_code=403, detail="Students can only view their own analytics")
-
-    if current_user.get("role") != "teacher" and current_user.get("role") != "student":
-        raise HTTPException(status_code=403, detail="Unauthorized")
+    # Resource-level authorization: students only themselves; faculty only
+    # students in their authorized classrooms/assignments; admin all.
+    assert_can_access_student(db, current_user, request.student_id)
 
     # Verify student exists
     student = db.query(User).filter(
@@ -1049,20 +1264,15 @@ def generate_student_analytics(
 )
 def get_quick_student_analytics(
     student_id: str,
-    current_user: dict = Depends(get_current_user_optional),
+    current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Get quick analytics summary using existing performance data.
 
-    Returns a simplified version without needing to submit detailed chapter data.
-    Optional auth - if not authenticated, allows access for testing/public access.
+    Requires authentication and enforces student ownership / faculty scope.
     """
-    # Optional auth check - only enforce if user is logged in
-    if current_user:
-        if current_user.get("role") == "student" and current_user["id"] != student_id:
-            raise HTTPException(
-                status_code=403, detail="Students can only view their own analytics")
+    assert_can_access_student(db, current_user, student_id)
 
     # Get existing performance data
     perf = db.query(StudentPerformance).filter(
@@ -1572,8 +1782,9 @@ def student_chat(
 
 
 @app.get("/analytics/course/{course_id}/co-attainment")
-def get_co_attainment(course_id: int, threshold: float = 70.0, db: Session = Depends(get_db)):
-    """Calculate CO attainment for a course"""
+def get_co_attainment(course_id: int, threshold: float = 70.0, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Calculate CO attainment for a course (faculty/admin)."""
+    require_faculty(current_user)
     course = db.query(Course).filter(Course.id == course_id).first()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -1616,8 +1827,9 @@ def get_co_attainment(course_id: int, threshold: float = 70.0, db: Session = Dep
 
 
 @app.get("/analytics/student/{student_id}/performance")
-def get_student_performance(student_id: int, db: Session = Depends(get_db)):
-    """Get student performance across all assessments"""
+def get_student_performance(student_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Get student performance across all assessments (faculty/admin)."""
+    require_faculty(current_user)
     student = db.query(Student).filter(Student.id == student_id).first()
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -1657,9 +1869,9 @@ def get_student_performance(student_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/analytics/program/{program_id}/po-attainment")
-def get_po_attainment(program_id: int, threshold: float = 70.0, db: Session = Depends(get_db)):
+def get_po_attainment(program_id: int, threshold: float = 70.0, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """
-    Calculate Program Outcome (PO) attainment using CO-PO correlation matrix.
+    Calculate Program Outcome (PO) attainment using CO-PO correlation matrix (faculty/admin).
 
     Logic:
     1. Fetch all Program Outcomes
@@ -1668,6 +1880,7 @@ def get_po_attainment(program_id: int, threshold: float = 70.0, db: Session = De
     4. Apply weighted average using correlation values
     5. Determine attainment level
     """
+    require_faculty(current_user)
 
     program_outcome = db.query(ProgramOutcome).filter(
         ProgramOutcome.id == program_id).first()
@@ -2121,10 +2334,8 @@ def update_subject(
     if not subject:
         raise HTTPException(status_code=404, detail="Subject not found")
 
-    # Only the creator can update
-    if subject.created_by != current_user["id"]:
-        raise HTTPException(
-            status_code=403, detail="You can only update your own subjects")
+    # Only the creator (or an admin) can update
+    authz.require_owner_or_admin(current_user, subject.created_by)
 
     if subject_update.name:
         subject.name = subject_update.name
@@ -2151,10 +2362,8 @@ def delete_subject(
     if not subject:
         raise HTTPException(status_code=404, detail="Subject not found")
 
-    # Only the creator can delete
-    if subject.created_by != current_user["id"]:
-        raise HTTPException(
-            status_code=403, detail="You can only delete your own subjects")
+    # Only the creator (or an admin) can delete
+    authz.require_owner_or_admin(current_user, subject.created_by)
 
     db.delete(subject)
     db.commit()
@@ -2193,7 +2402,8 @@ def list_program_outcomes(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """List program outcomes, optionally filtered by subject"""
+    """List program outcomes, optionally filtered by subject (faculty/admin)."""
+    require_faculty(current_user)
     query = db.query(ProgramOutcome)
     if subject_id:
         query = query.filter(ProgramOutcome.subject_id == subject_id)
@@ -2206,7 +2416,8 @@ def get_program_outcome(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Get a specific program outcome"""
+    """Get a specific program outcome (faculty/admin)."""
+    require_faculty(current_user)
     outcome = db.query(ProgramOutcome).filter(
         ProgramOutcome.id == outcome_id).first()
     if not outcome:
@@ -2232,6 +2443,7 @@ def update_program_outcome(
     if not outcome:
         raise HTTPException(
             status_code=404, detail="Program outcome not found")
+    authz.require_owner_or_admin(current_user, outcome.created_by)
 
     if outcome_update.description:
         outcome.description = outcome_update.description
@@ -2259,6 +2471,7 @@ def delete_program_outcome(
     if not outcome:
         raise HTTPException(
             status_code=404, detail="Program outcome not found")
+    authz.require_owner_or_admin(current_user, outcome.created_by)
 
     db.delete(outcome)
     db.commit()
@@ -2298,7 +2511,8 @@ def list_course_outcomes(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """List course outcomes, optionally filtered by subject"""
+    """List course outcomes, optionally filtered by subject (faculty/admin)."""
+    require_faculty(current_user)
     query = db.query(CourseOutcome)
     if subject_id:
         query = query.filter(CourseOutcome.subject_id == subject_id)
@@ -2311,7 +2525,8 @@ def get_course_outcome(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Get a specific course outcome"""
+    """Get a specific course outcome (faculty/admin)."""
+    require_faculty(current_user)
     outcome = db.query(CourseOutcome).filter(
         CourseOutcome.id == outcome_id).first()
     if not outcome:
@@ -2335,6 +2550,7 @@ def update_course_outcome(
         CourseOutcome.id == outcome_id).first()
     if not outcome:
         raise HTTPException(status_code=404, detail="Course outcome not found")
+    authz.require_owner_or_admin(current_user, outcome.created_by)
 
     if outcome_update.description:
         outcome.description = outcome_update.description
@@ -2363,6 +2579,7 @@ def delete_course_outcome(
         CourseOutcome.id == outcome_id).first()
     if not outcome:
         raise HTTPException(status_code=404, detail="Course outcome not found")
+    authz.require_owner_or_admin(current_user, outcome.created_by)
 
     db.delete(outcome)
     db.commit()
@@ -2402,7 +2619,8 @@ def list_learning_outcomes(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """List learning outcomes, optionally filtered by subject"""
+    """List learning outcomes, optionally filtered by subject (faculty/admin)."""
+    require_faculty(current_user)
     query = db.query(LearningOutcome)
     if subject_id:
         query = query.filter(LearningOutcome.subject_id == subject_id)
@@ -2415,7 +2633,8 @@ def get_learning_outcome(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Get a specific learning outcome"""
+    """Get a specific learning outcome (faculty/admin)."""
+    require_faculty(current_user)
     outcome = db.query(LearningOutcome).filter(
         LearningOutcome.id == outcome_id).first()
     if not outcome:
@@ -2441,6 +2660,7 @@ def update_learning_outcome(
     if not outcome:
         raise HTTPException(
             status_code=404, detail="Learning outcome not found")
+    authz.require_owner_or_admin(current_user, outcome.created_by)
 
     if outcome_update.description:
         outcome.description = outcome_update.description
@@ -2470,6 +2690,7 @@ def delete_learning_outcome(
     if not outcome:
         raise HTTPException(
             status_code=404, detail="Learning outcome not found")
+    authz.require_owner_or_admin(current_user, outcome.created_by)
 
     db.delete(outcome)
     db.commit()
@@ -2480,8 +2701,17 @@ def delete_learning_outcome(
 
 
 @app.post("/api/parse-outcomes", response_model=list[schemas.ParsedOutcomeItem])
-def parse_outcomes_text(request: schemas.ParseOutcomesRequest):
-    """Parse raw text and extract PO/CO/LO outcomes using strict LLM parsing."""
+def parse_outcomes_text(
+    request: schemas.ParseOutcomesRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Parse raw text and extract PO/CO/LO outcomes using strict LLM parsing.
+
+    Authorized faculty only; the endpoint is rate limited because it calls
+    a paid LLM provider.
+    """
+    require_faculty(current_user)
+    check_rate_limit(f"parse-outcomes:{current_user['id']}", 10, 60)
     # pyrefly: ignore [missing-import]
     from google import genai
     # pyrefly: ignore [missing-import]
@@ -2603,11 +2833,20 @@ def bulk_import_program_outcomes(
         raise HTTPException(
             status_code=403, detail="Only teachers can import outcomes")
 
-    # Verify subject exists
+    # Verify subject exists and is within the caller's scope
     subject = db.query(Subject).filter(
         Subject.id == request.subject_id).first()
     if not subject:
         raise HTTPException(status_code=404, detail="Subject not found")
+    if (
+        not is_admin(current_user)
+        and subject.created_by
+        and str(subject.created_by) != str(current_user.get("id"))
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only import outcomes into your own subjects",
+        )
 
     imported_count = 0
     for outcome_item in request.outcomes:
@@ -2642,11 +2881,20 @@ def bulk_import_course_outcomes(
         raise HTTPException(
             status_code=403, detail="Only teachers can import outcomes")
 
-    # Verify subject exists
+    # Verify subject exists and is within the caller's scope
     subject = db.query(Subject).filter(
         Subject.id == request.subject_id).first()
     if not subject:
         raise HTTPException(status_code=404, detail="Subject not found")
+    if (
+        not is_admin(current_user)
+        and subject.created_by
+        and str(subject.created_by) != str(current_user.get("id"))
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only import outcomes into your own subjects",
+        )
 
     imported_count = 0
     for outcome_item in request.outcomes:
@@ -2681,11 +2929,20 @@ def bulk_import_learning_outcomes(
         raise HTTPException(
             status_code=403, detail="Only teachers can import outcomes")
 
-    # Verify subject exists
+    # Verify subject exists and is within the caller's scope
     subject = db.query(Subject).filter(
         Subject.id == request.subject_id).first()
     if not subject:
         raise HTTPException(status_code=404, detail="Subject not found")
+    if (
+        not is_admin(current_user)
+        and subject.created_by
+        and str(subject.created_by) != str(current_user.get("id"))
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only import outcomes into your own subjects",
+        )
 
     imported_count = 0
     for outcome_item in request.outcomes:
@@ -2718,9 +2975,14 @@ def create_assignment(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can create assignments")
+    require_faculty(current_user)
+
+    # Faculty may only create assignments in classrooms they own.
+    if payload.classroom_id and not is_admin(current_user):
+        from database_classroom import Classroom as _Classroom
+        classroom = db.query(_Classroom).filter(_Classroom.id == payload.classroom_id).first()
+        if classroom is not None:
+            assert_can_manage_classroom(db, current_user, classroom)
 
     assignment = DBAssignment(
         teacher_id=current_user["id"],
@@ -2767,10 +3029,21 @@ def list_assignments(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    query = db.query(DBAssignment)
+    query = visible_assignment_query(db, current_user)
     if teacher_id:
-        query = query.filter(DBAssignment.teacher_id == teacher_id)
+        if is_admin(current_user) or str(teacher_id) == str(current_user.get("id")):
+            query = query.filter(DBAssignment.teacher_id == teacher_id)
+        else:
+            raise HTTPException(
+                status_code=403,
+                detail="You are not authorized to view another faculty member's assignments",
+            )
     assignments = query.order_by(DBAssignment.created_at.desc()).all()
+    if is_student(current_user):
+        assignments = [
+            a for a in assignments
+            if authz.student_can_view_assignment(db, str(current_user.get("id")), a)
+        ]
 
     # Manually serialize to include questions + co_code
     result = []
@@ -2817,6 +3090,7 @@ def get_assignment(
     a = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
     if not a:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_view_assignment(db, current_user, a)
     return a
 
 
@@ -2829,6 +3103,7 @@ def delete_assignment(
     a = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
     if not a:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_manage_assignment(db, current_user, a)
     db.delete(a)
     db.commit()
     return {"message": "Assignment deleted"}
@@ -2842,7 +3117,8 @@ def list_assignment_lo_mappings(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    rows = (
+    require_faculty(current_user)
+    query = (
         db.query(
             AssignmentLOMapping.id,
             AssignmentLOMapping.assignment_id,
@@ -2851,8 +3127,12 @@ def list_assignment_lo_mappings(
             LearningOutcome.description.label("learning_outcome_description"),
         )
         .outerjoin(LearningOutcome, AssignmentLOMapping.learning_outcome_id == LearningOutcome.id)
-        .all()
     )
+    if not is_admin(current_user):
+        query = query.join(DBAssignment, DBAssignment.id == AssignmentLOMapping.assignment_id).filter(
+            DBAssignment.teacher_id == str(current_user.get("id"))
+        )
+    rows = query.all()
     return [
         {
             "id": r.id,
@@ -2874,6 +3154,10 @@ def list_questions(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_view_assignment(db, current_user, assignment)
     return (
         db.query(DBQuestion)
         .filter(DBQuestion.assignment_id == assignment_id)
@@ -2889,12 +3173,11 @@ def add_question(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can add questions")
+    require_faculty(current_user)
     a = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
     if not a:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_manage_assignment(db, current_user, a)
     max_num = db.query(func.max(DBQuestion.question_number)).filter(
         DBQuestion.assignment_id == assignment_id).scalar() or 0
     q = DBQuestion(
@@ -2917,12 +3200,14 @@ def delete_question(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can delete questions")
+    require_faculty(current_user)
     q = db.query(DBQuestion).filter(DBQuestion.id == question_id).first()
     if not q:
         raise HTTPException(status_code=404, detail="Question not found")
+    assignment = db.query(DBAssignment).filter(DBAssignment.id == q.assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_manage_assignment(db, current_user, assignment)
     db.delete(q)
     db.commit()
     return {"message": "Question deleted"}
@@ -2944,8 +3229,17 @@ async def upload_past_paper(
     Extracts individual questions and stores them in the DB for use as
     reference material during question generation.
     """
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can upload past papers")
+    require_faculty(current_user)
+    subject = db.query(Subject).filter(Subject.id == subject_id).first()
+    if subject is None:
+        raise HTTPException(status_code=404, detail="Subject not found")
+    if (
+        not is_admin(current_user)
+        and subject.created_by
+        and str(subject.created_by) != str(current_user.get("id"))
+    ):
+        raise HTTPException(
+            status_code=403, detail="You can only upload past papers for your own subjects")
 
     subject = db.query(Subject).filter(Subject.id == subject_id).first()
     if not subject:
@@ -3074,8 +3368,17 @@ def clear_past_papers(
     db: Session = Depends(get_db),
 ):
     """Delete all past paper questions for a subject."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can clear past papers")
+    require_faculty(current_user)
+    subject = db.query(Subject).filter(Subject.id == subject_id).first()
+    if subject is None:
+        raise HTTPException(status_code=404, detail="Subject not found")
+    if (
+        not is_admin(current_user)
+        and subject.created_by
+        and str(subject.created_by) != str(current_user.get("id"))
+    ):
+        raise HTTPException(
+            status_code=403, detail="You can only clear past papers for your own subjects")
     deleted = db.query(PastPaperQuestion).filter(PastPaperQuestion.subject_id == subject_id).delete()
     db.commit()
     return {"message": f"{deleted} past paper questions deleted."}
@@ -3389,9 +3692,12 @@ def create_model_solution(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can upload model solutions")
+    require_faculty(current_user)
+    assignment = db.query(DBAssignment).filter(
+        DBAssignment.id == payload.assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_manage_assignment(db, current_user, assignment)
     sol = DBModelSolution(
         assignment_id=payload.assignment_id,
         question_id=payload.question_id,
@@ -3411,7 +3717,14 @@ def list_model_solutions(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    # Model solutions expose the answer key: faculty/admin only, scoped to
+    # assignments the caller owns.
+    require_faculty(current_user)
     q = db.query(DBModelSolution)
+    if not is_admin(current_user):
+        q = q.join(
+            DBAssignment, DBAssignment.id == DBModelSolution.assignment_id
+        ).filter(DBAssignment.teacher_id == str(current_user.get("id")))
     if assignment_id:
         q = q.filter(DBModelSolution.assignment_id == assignment_id)
     return q.all()
@@ -3423,13 +3736,15 @@ def delete_model_solution(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can delete solutions")
+    require_faculty(current_user)
     sol = db.query(DBModelSolution).filter(
         DBModelSolution.id == solution_id).first()
     if not sol:
         raise HTTPException(status_code=404, detail="Model solution not found")
+    assignment = db.query(DBAssignment).filter(
+        DBAssignment.id == sol.assignment_id).first()
+    if assignment:
+        assert_can_manage_assignment(db, current_user, assignment)
     db.delete(sol)
     db.commit()
     return {"message": "Deleted"}
@@ -3769,9 +4084,12 @@ async def upload_model_solution_pdf(
     db: Session = Depends(get_db),
 ):
     """Upload a PDF model solution and extract text from it"""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can upload solutions")
+    require_faculty(current_user)
+    assignment = db.query(DBAssignment).filter(
+        DBAssignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_manage_assignment(db, current_user, assignment)
 
     # Save file
     ext = file.filename.split(".")[-1] if file.filename else "pdf"
@@ -3916,16 +4234,15 @@ def re_evaluate_submission(
     - Marks were stuck at 0 due to no questions being defined at the time.
     - Teacher uploads a new/corrected model solution and wants to re-score all.
 
-    Teachers can re-evaluate any submission.
-    Students can only re-evaluate their own submission.
+    Re-evaluation WRITES marks, so only the assignment's faculty owner (or
+    an administrator) may trigger it.  Students must never be able to
+    trigger a grade change on their own or anyone else's submission.
     """
     sub = db.query(DBSubmission).filter(DBSubmission.id == submission_id).first()
     if not sub:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    # Auth check
-    if current_user.get("role") == "student" and sub.student_id != current_user["id"]:
-        raise HTTPException(status_code=403, detail="Cannot re-evaluate another student's submission")
+    assert_can_grade_submission(db, current_user, sub)
 
     result = _run_auto_evaluation(submission_id, db)
 
@@ -3951,12 +4268,12 @@ def re_evaluate_all_submissions(
     Use this after uploading a new model solution so all existing
     submissions are scored immediately. Teacher only.
     """
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can bulk re-evaluate")
+    require_faculty(current_user)
 
     assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
     if not assignment:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    assert_can_manage_assignment(db, current_user, assignment)
 
     submissions = db.query(DBSubmission).filter(
         DBSubmission.assignment_id == assignment_id
@@ -3993,16 +4310,21 @@ def get_student_assignments(
 ):
     """Return all published assignments with submission status for the logged-in student.
 
-    Since classroom membership is managed via localStorage (not the DB),
-    we return ALL published assignments and let the frontend filter by classroom_id.
     Includes per-question data and submission status for this student.
     """
+    # Scope: admin sees all; faculty see their own; students only see
+    # published assignments they are entitled to (classroom membership).
     assignments = (
-        db.query(DBAssignment)
+        visible_assignment_query(db, current_user)
         .filter(DBAssignment.status == "published")
         .order_by(DBAssignment.created_at.desc())
         .all()
     )
+    if is_student(current_user):
+        assignments = [
+            a for a in assignments
+            if authz.student_can_view_assignment(db, str(current_user["id"]), a)
+        ]
 
     result = []
     for a in assignments:
@@ -4085,11 +4407,20 @@ def list_submissions_api(
     Teachers can view all submissions.
     Students can only view their own submissions.
     """
-    if current_user.get("role") == "student":
+    if is_student(current_user):
         # Students can only see their own submissions
         student_id = current_user["id"]
-
-    query = db.query(DBSubmission)
+        query = db.query(DBSubmission).filter(
+            DBSubmission.student_id == current_user["id"])
+    else:
+        query = db.query(DBSubmission)
+        # Faculty only see submissions for assignments they own.
+        if not is_admin(current_user):
+            query = query.join(
+                DBAssignment, DBAssignment.id == DBSubmission.assignment_id
+            ).filter(DBAssignment.teacher_id == str(current_user.get("id")))
+        if student_id:
+            assert_can_access_student(db, current_user, student_id)
     if assignment_id:
         query = query.filter(DBSubmission.assignment_id == assignment_id)
     if student_id:
@@ -4148,14 +4479,12 @@ def evaluate_submission(
     db: Session = Depends(get_db),
 ):
     """AI-evaluate a student submission against model solutions"""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can trigger evaluation")
-
     sub = db.query(DBSubmission).filter(
         DBSubmission.id == submission_id).first()
     if not sub:
         raise HTTPException(status_code=404, detail="Submission not found")
+    # Evaluation writes marks: only the owning faculty member or an admin.
+    assert_can_grade_submission(db, current_user, sub)
 
     # Get the assignment and its questions
     questions = (
@@ -4446,10 +4775,14 @@ def get_evaluations(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    submission = db.query(DBSubmission).filter(DBSubmission.id == submission_id).first()
+    if not submission:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    # Evaluations embed solution text and AI scores: ownership enforced.
+    assert_can_view_submission(db, current_user, submission)
     evaluations = db.query(DBQuestionEvaluation).filter(
         DBQuestionEvaluation.submission_id == submission_id
     ).all()
-    submission = db.query(DBSubmission).filter(DBSubmission.id == submission_id).first()
     solutions = db.query(DBModelSolution).filter(
         DBModelSolution.assignment_id == submission.assignment_id
     ).all() if submission else []
@@ -4590,8 +4923,7 @@ def update_research_trend(
     trend = db.query(ResearchTrend).filter(ResearchTrend.id == trend_id).first()
     if not trend:
         raise HTTPException(status_code=404, detail="Research trend not found")
-    if trend.created_by != current_user["id"] and current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only the owner or a teacher can update this trend")
+    authz.require_owner_or_admin(current_user, trend.created_by)
     trend.title = payload.title.strip()
     trend.summary = payload.summary.strip()
     trend.source = payload.source.strip() if payload.source else None
@@ -4612,8 +4944,7 @@ def delete_research_trend(
     trend = db.query(ResearchTrend).filter(ResearchTrend.id == trend_id).first()
     if not trend:
         raise HTTPException(status_code=404, detail="Research trend not found")
-    if trend.created_by != current_user["id"] and current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only the owner or a teacher can delete this trend")
+    authz.require_owner_or_admin(current_user, trend.created_by)
     db.delete(trend)
     db.commit()
     return {"message": "Research trend deleted"}
@@ -4627,13 +4958,19 @@ def override_evaluation(
     db: Session = Depends(get_db),
 ):
     """Teacher overrides the AI score for a question evaluation"""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can override scores")
+    # Grading actions are faculty-only, and assert_can_grade_submission below
+    # additionally scopes faculty to the assignments they actually own.
+    require_faculty(current_user)
     ev = db.query(DBQuestionEvaluation).filter(
         DBQuestionEvaluation.id == evaluation_id).first()
     if not ev:
         raise HTTPException(status_code=404, detail="Evaluation not found")
+    parent = db.query(DBSubmission).filter(
+        DBSubmission.id == ev.submission_id).first()
+    if not parent:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    # Score override is a grading action: owning faculty or admin only.
+    assert_can_grade_submission(db, current_user, parent)
     ev.teacher_override = payload.final_score
     ev.final_score = payload.final_score
     if payload.feedback:
@@ -4664,11 +5001,27 @@ def create_submission(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    # Teachers can create submissions on behalf of students
-    if payload.student_id and current_user.get("role") == "teacher":
+    assignment = db.query(DBAssignment).filter(
+        DBAssignment.id == payload.assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+
+    # Teachers may only create submissions for assignments they own and
+    # students inside their authorized scope.  Students may only submit to
+    # assignments they can actually view (published + enrolled classroom).
+    if is_faculty(current_user) and not is_student(current_user):
+        if not is_admin(current_user):
+            assert_can_manage_assignment(db, current_user, assignment)
+        if not payload.student_id:
+            raise HTTPException(
+                status_code=400,
+                detail="student_id is required when creating a submission on behalf of a student",
+            )
+        assert_can_access_student(db, current_user, payload.student_id)
         target_student_id = payload.student_id
     else:
-        target_student_id = current_user["id"]
+        assert_can_view_assignment(db, current_user, assignment)
+        target_student_id = str(current_user["id"])
 
     # Check for existing submission (unique constraint)
     existing = db.query(DBSubmission).filter(
@@ -4695,19 +5048,10 @@ def create_submission(
     return sub
 
 
-@app.get("/api/submissions", response_model=list[schemas.APISubmissionResponse])
-def list_submissions(
-    assignment_id: str = None,
-    student_id: str = None,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    query = db.query(DBSubmission)
-    if assignment_id:
-        query = query.filter(DBSubmission.assignment_id == assignment_id)
-    if student_id:
-        query = query.filter(DBSubmission.student_id == student_id)
-    return query.order_by(DBSubmission.submitted_at.desc()).all()
+# NOTE: a duplicate `GET /api/submissions` (list_submissions) used to be
+# defined here.  FastAPI serves the FIRST registration (list_submissions_api
+# above), so the unreachable duplicate was removed — guarded by
+# test_sprint1_remainder.py::test_no_duplicate_routes.
 
 
 @app.put("/api/submissions/{submission_id}", response_model=schemas.APISubmissionResponse)
@@ -4721,6 +5065,10 @@ def update_submission(
         DBSubmission.id == submission_id).first()
     if not sub:
         raise HTTPException(status_code=404, detail="Submission not found")
+    # Only the owning faculty member (or an administrator) may change marks,
+    # grade or feedback.  Students must never be able to write these fields,
+    # even via a generic update request.
+    assert_can_grade_submission(db, current_user, sub)
     if payload.marks is not None:
         sub.marks = payload.marks
     if payload.grade is not None:
@@ -4836,6 +5184,116 @@ async def upload_submission_pdf(
     }
 
 
+# ============= AUTHORIZED FILE DOWNLOADS =============
+# The static app.mount("/uploads", StaticFiles(...)) was removed — files on
+# disk are never served directly.  Every download goes through this
+# authenticated endpoint instead.
+
+
+_UPLOAD_KINDS = {"submission", "solution", "material"}
+
+
+def _resolve_upload_path(rel_path: Optional[str]) -> Optional[str]:
+    """Resolve a stored DB ``file_path`` value inside UPLOADS_DIR.
+
+    Existing values keep working (``submissions/<uuid>.pdf``,
+    ``submissions/<user>/<uuid>.ext``, ``solutions/<uuid>.pdf``,
+    ``<user>/<uuid>.png``, ``material_<hex>.pdf``); anything that resolves
+    outside the uploads directory is rejected (path-traversal guard).
+    """
+    if not rel_path:
+        return None
+    base = os.path.realpath(UPLOADS_DIR)
+    full = os.path.realpath(os.path.join(base, str(rel_path)))
+    if full != base and not full.startswith(base + os.sep):
+        return None
+    if not os.path.isfile(full):
+        return None
+    return full
+
+
+def _is_classroom_affiliate(db: Session, current_user: dict) -> bool:
+    """Admins, teachers who own a classroom, and students who joined one."""
+    if is_admin(current_user):
+        return True
+    uid = str(current_user["id"])
+    if db.query(database_classroom.Classroom.id).filter(
+            database_classroom.Classroom.teacher_id == uid).first():
+        return True
+    return (
+        db.query(database_classroom.ClassroomMember.id)
+        .filter(database_classroom.ClassroomMember.student_id == uid)
+        .first() is not None
+    )
+
+
+@app.get("/api/files/{kind}/{file_id}")
+def download_file(
+    kind: str,
+    file_id: str,
+    field: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Serve an uploaded file after authorizing the caller.
+
+    Authorization per kind:
+      * ``submissions`` — a student only their own submission; faculty only
+        submissions of assignments they own (admin sees all);
+      * ``solutions``   — faculty only, scoped to their own assignments;
+      * ``materials``   — classroom affiliates only (owning teacher, member,
+        admin).
+
+    ``file_id`` is the DB row id for submissions/solutions and the stored
+    filename for materials; the stored ``file_path`` value in the DB is used
+    verbatim, so existing rows keep working.
+    """
+    kind_key = kind.strip().lower().rstrip("s")
+    if kind_key not in _UPLOAD_KINDS:
+        raise HTTPException(status_code=404, detail="Unknown file kind")
+
+    rel_path: Optional[str] = None
+
+    if kind_key == "submission":
+        sub = db.query(DBSubmission).filter(DBSubmission.id == file_id).first()
+        if not sub:
+            raise HTTPException(status_code=404, detail="File not found")
+        # student = own submission only; teacher = own assignments only
+        assert_can_view_submission(db, current_user, sub)
+        if field == "image":
+            rel_path = sub.image_path
+        elif field == "pdf":
+            rel_path = sub.pdf_path
+        else:
+            rel_path = sub.pdf_path or sub.image_path
+    elif kind_key == "solution":
+        # Model solutions are teacher-only material.
+        require_faculty(current_user)
+        sol = db.query(DBModelSolution).filter(
+            DBModelSolution.id == file_id).first()
+        if not sol:
+            raise HTTPException(status_code=404, detail="File not found")
+        assignment = db.query(DBAssignment).filter(
+            DBAssignment.id == sol.assignment_id).first()
+        if not assignment:
+            raise HTTPException(status_code=404, detail="File not found")
+        assert_can_manage_assignment(db, current_user, assignment)
+        rel_path = sol.file_path
+    else:  # material — classroom members only
+        if not _is_classroom_affiliate(db, current_user):
+            raise HTTPException(
+                status_code=403,
+                detail="Only classroom members can access course materials",
+            )
+        rel_path = file_id
+
+    full_path = _resolve_upload_path(rel_path)
+    if not full_path:
+        raise HTTPException(status_code=404, detail="File not found")
+    media_type = mimetypes.guess_type(full_path)[0] or "application/octet-stream"
+    return FileResponse(full_path, media_type=media_type)
+
+
 # ============= CO-PO MAPPING ENDPOINTS (Active) =============
 
 
@@ -4844,7 +5302,8 @@ def list_co_po_mappings(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """List all CO-PO correlation mappings"""
+    """List all CO-PO correlation mappings (faculty/admin)."""
+    require_faculty(current_user)
     return db.query(COPOMappingActive).all()
 
 
@@ -4907,6 +5366,38 @@ def delete_co_po_mapping(
 # ============= REPORT / EXPORT ENDPOINTS =============
 
 
+def _assert_can_manage_attendance_session(db: Session, current_user: dict, session) -> None:
+    """Only the session creator, the owning class teacher or an admin may edit."""
+    if is_admin(current_user):
+        return
+    if str(getattr(session, "created_by", "")) == str(current_user.get("id")):
+        return
+    classroom_id = getattr(session, "classroom_id", None)
+    if classroom_id:
+        from database_classroom import Classroom as _Classroom
+        classroom = db.query(_Classroom).filter(_Classroom.id == classroom_id).first()
+        if classroom is not None and authz.can_manage_classroom(db, current_user, classroom):
+            return
+    raise HTTPException(
+        status_code=403,
+        detail="Only the session owner or an administrator may perform this action",
+    )
+
+
+def _assert_attendance_scope(db: Session, current_user: dict, student_id: str) -> None:
+    """Enforce student scope for attendance writes.
+
+    Legacy/localStorage student ids are not present in the users table; those
+    are allowed so existing classroom workflows keep working.  Any real user
+    record is subject to full ownership/faculty-scope checks.
+    """
+    from database import User
+
+    if db.query(User.id).filter(User.id == student_id).first() is None:
+        return
+    assert_can_access_student(db, current_user, student_id)
+
+
 def _attendance_summary(student_id: str, db: Session) -> dict:
     records = db.query(AttendanceRecord).filter(AttendanceRecord.student_id == student_id).all()
     present = sum(record.status == "present" for record in records)
@@ -4951,8 +5442,13 @@ def create_attendance_session(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can create attendance sessions")
+    require_faculty(current_user)
+    if payload.classroom_id and not is_admin(current_user):
+        from database_classroom import Classroom as _Classroom
+        classroom = db.query(_Classroom).filter(
+            _Classroom.id == payload.classroom_id).first()
+        if classroom is not None:
+            assert_can_manage_classroom(db, current_user, classroom)
     session = AttendanceSession(**payload.model_dump(), created_by=current_user["id"])
     db.add(session)
     db.commit()
@@ -4967,11 +5463,12 @@ def record_attendance(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can record attendance")
+    require_faculty(current_user)
     session = db.query(AttendanceSession).filter(AttendanceSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Attendance session not found")
+    _assert_can_manage_attendance_session(db, current_user, session)
+    _assert_attendance_scope(db, current_user, payload.student_id)
     record = _upsert_attendance_record(session_id, payload, db)
     db.commit()
     db.refresh(record)
@@ -4987,11 +5484,13 @@ def record_attendance_bulk(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can record attendance")
+    require_faculty(current_user)
     session = db.query(AttendanceSession).filter(AttendanceSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Attendance session not found")
+    _assert_can_manage_attendance_session(db, current_user, session)
+    for record in payload.records:
+        _assert_attendance_scope(db, current_user, record.student_id)
     records = [_upsert_attendance_record(session_id, record, db) for record in payload.records]
     db.commit()
     for record in records:
@@ -5007,11 +5506,11 @@ def get_attendance_session_summary(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can view session summaries")
+    require_faculty(current_user)
     session = db.query(AttendanceSession).filter(AttendanceSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Attendance session not found")
+    _assert_can_manage_attendance_session(db, current_user, session)
     records = db.query(AttendanceRecord).filter(AttendanceRecord.session_id == session_id).all()
     present = sum(record.status == "present" for record in records)
     late = sum(record.status == "late" for record in records)
@@ -5028,8 +5527,15 @@ def get_attendance_classroom_summary(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can view classroom summaries")
+    require_faculty(current_user)
+    if not is_admin(current_user):
+        from database_classroom import Classroom as _Classroom
+        classroom = db.query(_Classroom).filter(_Classroom.id == classroom_id).first()
+        if classroom is None or not authz.can_manage_classroom(db, current_user, classroom):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the class owner or an administrator may view this summary",
+            )
     sessions = db.query(AttendanceSession).filter(AttendanceSession.classroom_id == classroom_id).all()
     records = db.query(AttendanceRecord).filter(AttendanceRecord.session_id.in_([session.id for session in sessions])).all() if sessions else []
     present = sum(record.status == "present" for record in records)
@@ -5048,8 +5554,7 @@ def get_engagement_summary(
     db: Session = Depends(get_db),
 ):
     target_id = student_id or current_user["id"]
-    if current_user.get("role") != "teacher" and target_id != current_user["id"]:
-        raise HTTPException(status_code=403, detail="You cannot view this engagement summary")
+    assert_can_access_student(db, current_user, target_id)
     submissions = db.query(DBSubmission).filter(DBSubmission.student_id == target_id).all()
     graded = [submission for submission in submissions if submission.marks is not None]
     average_score = round(sum(submission.marks for submission in graded) / len(graded), 2) if graded else None
@@ -5065,8 +5570,7 @@ def get_attendance_summary(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current_user.get("role") != "teacher" and current_user.get("id") != student_id:
-        raise HTTPException(status_code=403, detail="You cannot view this attendance summary")
+    assert_can_access_student(db, current_user, student_id)
     return _attendance_summary(student_id, db)
 
 
@@ -5075,9 +5579,13 @@ def report_co_attainment(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """CO attainment report — average LO scores for each CO across all students."""
+    """CO attainment report — average LO scores for each CO across students."""
+    require_faculty(current_user)
     from collections import defaultdict
     students = db.query(User).filter(User.role == "student").all()
+    allowed_students = scoped_student_ids(db, current_user)
+    if allowed_students is not None:
+        students = [s for s in students if str(s.id) in allowed_students]
     cos = db.query(CourseOutcome).all()
     los = db.query(LearningOutcome).all()
 
@@ -5143,6 +5651,7 @@ def report_po_attainment(
     db: Session = Depends(get_db),
 ):
     """PO attainment report — average CO scores for each PO, optionally weighted by CO-PO correlation."""
+    require_faculty(current_user)
     from collections import defaultdict
     # Get CO attainment first (reuse logic)
     co_report = report_co_attainment(current_user=current_user, db=db)
@@ -5193,10 +5702,8 @@ def export_student_performance_csv(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Export student performance data as CSV."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can export reports")
+    """Export student performance data as CSV (scoped to the caller's students)."""
+    require_faculty(current_user)
 
     # pyrefly: ignore [missing-import]
     from fastapi.responses import StreamingResponse
@@ -5204,6 +5711,9 @@ def export_student_performance_csv(
     import io
 
     students = db.query(User).filter(User.role == "student").all()
+    allowed_students = scoped_student_ids(db, current_user)
+    if allowed_students is not None:
+        students = [s for s in students if str(s.id) in allowed_students]
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Student Name", "Email", "Marks", "Attendance", "Internals",
@@ -5233,9 +5743,7 @@ def export_co_attainment_csv(
     db: Session = Depends(get_db),
 ):
     """Export CO attainment as CSV."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can export reports")
+    require_faculty(current_user)
 
     # pyrefly: ignore [missing-import]
     from fastapi.responses import StreamingResponse
@@ -5266,9 +5774,7 @@ def export_po_attainment_csv(
     db: Session = Depends(get_db),
 ):
     """Export PO attainment as CSV."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can export reports")
+    require_faculty(current_user)
 
     # pyrefly: ignore [missing-import]
     from fastapi.responses import StreamingResponse
@@ -5299,8 +5805,7 @@ def export_accreditation_package(
     db: Session = Depends(get_db),
 ):
     """Download a reproducible accreditation evidence package."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can export accreditation packages")
+    require_faculty(current_user)
 
     import csv
     import io
@@ -5313,6 +5818,9 @@ def export_accreditation_package(
     co_report = report_co_attainment(current_user=current_user, db=db)
     po_report = report_po_attainment(current_user=current_user, db=db)
     students = db.query(User).filter(User.role == "student").all()
+    allowed_students = scoped_student_ids(db, current_user)
+    if allowed_students is not None:
+        students = [s for s in students if str(s.id) in allowed_students]
 
     def csv_text(headers, rows):
         output = io.StringIO()
@@ -5369,8 +5877,7 @@ def export_accreditation_html(
     db: Session = Depends(get_db),
 ):
     """Download a print-friendly accreditation report assembled from current report data."""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(status_code=403, detail="Only teachers can export accreditation reports")
+    require_faculty(current_user)
     # pyrefly: ignore [missing-import]
     from fastapi.responses import HTMLResponse
     from html import escape
@@ -5378,6 +5885,9 @@ def export_accreditation_html(
     co_report = report_co_attainment(current_user=current_user, db=db)
     po_report = report_po_attainment(current_user=current_user, db=db)
     students = db.query(User).filter(User.role == "student").all()
+    allowed_students = scoped_student_ids(db, current_user)
+    if allowed_students is not None:
+        students = [s for s in students if str(s.id) in allowed_students]
     generated_at = datetime.now(timezone.utc).isoformat()
     co_rows = "".join(f"<tr><td>{escape(str(row['co_code']))}</td><td>{escape(str(row['co_description']))}</td><td>{row['avg_score']:.2f}</td><td>{row['student_count']}</td></tr>" for row in co_report)
     po_rows = "".join(f"<tr><td>{escape(str(row['po_code']))}</td><td>{escape(str(row['po_description']))}</td><td>{row['weighted_avg_score']:.2f}</td><td>{row['co_count']}</td></tr>" for row in po_report)
@@ -5407,6 +5917,7 @@ def get_student_scores(
     db: Session = Depends(get_db),
 ):
     """Compute PO/CO/LO attainment scores for a student based on graded submissions."""
+    assert_can_access_student(db, current_user, student_id)
     # Get all submissions with marks for the student
     subs = (
         db.query(DBSubmission)
@@ -5543,13 +6054,14 @@ def get_analytics_students(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Get list of all students with LES data for analytics dashboard (teachers only)"""
-    if current_user.get("role") != "teacher":
-        raise HTTPException(
-            status_code=403, detail="Only teachers can access this")
+    """Get students with LES data for the analytics dashboard (scoped faculty)."""
+    require_faculty(current_user)
 
     try:
         students = db.query(User).filter(User.role == "student").all()
+        allowed_students = scoped_student_ids(db, current_user)
+        if allowed_students is not None:
+            students = [s for s in students if str(s.id) in allowed_students]
         result = []
 
         for student in students:
@@ -5764,7 +6276,9 @@ if LES_AVAILABLE:
         retrain_endpoint(app, get_db, get_current_user)
         statistical_validation_endpoint(app, get_db, get_current_user)
         model_status_endpoint(app, get_db, get_current_user)
-        get_analytics_students_endpoint(app, get_db, get_current_user)
+        # NOTE: GET /api/analytics/students is defined directly in main.py
+        # (registered first, so it is the served route); the duplicate
+        # new_endpoints.get_analytics_students_endpoint was removed.
         print("OK: LES Engine endpoints registered successfully")
     except Exception as e:
         print(f"WARNING: Could not register LES Engine endpoints: {e}")
@@ -5772,58 +6286,10 @@ if LES_AVAILABLE:
 
 
 
-# ─── GET /api/student/assignments ─────────────────────────────────────────────
-# Returns all PUBLISHED assignments.  The frontend further filters by the
-# classroom_id fields to show only relevant ones.
-
-@app.get("/api/student/assignments")
-def get_student_assignments(
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Return published assignments for the logged-in student."""
-    assignments = (
-        db.query(DBAssignment)
-        .filter(DBAssignment.status == "published")
-        .order_by(DBAssignment.created_at.desc())
-        .all()
-    )
-
-    result = []
-    for a in assignments:
-        # Check if this student has submitted
-        sub = db.query(DBSubmission).filter(
-            DBSubmission.assignment_id == a.id,
-            DBSubmission.student_id == current_user["id"],
-        ).first()
-
-        submission_status = "pending"
-        if sub:
-            submission_status = "graded" if sub.marks is not None else "submitted"
-
-        questions = db.query(DBQuestion).filter(DBQuestion.assignment_id == a.id).all()
-
-        result.append({
-            "id": str(a.id),
-            "title": a.title,
-            "description": a.description or "",
-            "due_date": a.due_date.isoformat() if a.due_date else None,
-            "total_marks": a.total_marks,
-            "status": a.status,
-            "classroom_id": str(a.classroom_id) if getattr(a, "classroom_id", None) else None,
-            "subject_id": a.subject_id,
-            "created_at": a.created_at.isoformat(),
-            "questions": [
-                {
-                    "question_text": q.question_text,
-                    "marks": q.marks,
-                    "difficulty": q.difficulty,
-                }
-                for q in questions
-            ],
-            "submission_status": submission_status,
-        })
-    return result
+# NOTE: a duplicate `GET /api/student/assignments` used to be defined here.
+# FastAPI serves the FIRST registration (the richer handler near the STUDENT
+# ASSIGNMENTS ENDPOINTS section), so the unreachable duplicate was removed —
+# guarded by test_sprint1_remainder.py::test_no_duplicate_routes.
 
 
 # ─── GET /api/teacher/classrooms ──────────────────────────────────────────────
