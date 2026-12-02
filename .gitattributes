@@ -1,0 +1,18 @@
+# Normalize line endings: LF in the repository, whatever the platform
+# needs in the working tree. Prevents CRLF/LF churn on Windows checkouts
+# and keeps shell scripts executable with consistent bytes.
+* text=auto eol=lf
+
+# Binary files must never be transformed.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.db binary

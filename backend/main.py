@@ -140,25 +140,32 @@ def _seed_default_users():
 
 _seed_default_users()
 
+def _docs_paths() -> tuple:
+    """Return (docs_url, redoc_url, openapi_url) or (None, None, None).
+
+    The interactive API docs are a development convenience only: they are
+    enabled when — and ONLY when — ENVIRONMENT is explicitly
+    "development" (case/whitespace-insensitive).  An unset value, "test",
+    "staging" or "production" all keep /docs, /redoc and /openapi.json
+    disabled (404), so the full route catalogue is never exposed outside
+    local development.  The legacy APP_ENV alias is deliberately NOT
+    honoured here: only ENVIRONMENT gates the docs.
+    """
+    env = os.getenv("ENVIRONMENT", "").strip().lower()
+    if env == "development":
+        return "/docs", "/redoc", "/openapi.json"
+    return None, None, None
+
+
+_DOCS_URL, _REDOC_URL, _OPENAPI_URL = _docs_paths()
+
 app = FastAPI(
     title="Academic Process Automation API",
     description="FastAPI backend for hybrid AI-based academic system",
     version="1.0.0",
-    # API docs are a development convenience only: /docs, /redoc and
-    # /openapi.json are disabled unless ENVIRONMENT resolves to "development"
-    # so production never exposes the full route catalogue.
-    docs_url="/docs" if (
-        os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
-        == "development"
-    ) else None,
-    redoc_url="/redoc" if (
-        os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
-        == "development"
-    ) else None,
-    openapi_url="/openapi.json" if (
-        os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
-        == "development"
-    ) else None,
+    docs_url=_DOCS_URL,
+    redoc_url=_REDOC_URL,
+    openapi_url=_OPENAPI_URL,
 )
 
 # ── Request guards for expensive endpoints ─────────────────────────────────
@@ -178,14 +185,19 @@ _GUARDED_WINDOW_SECONDS = 60.0
 
 
 class _RequestGuardsMiddleware:
-    """Per-user rate limit (``authz.check_rate_limit``) + hard request timeout.
+    """Per-user rate limit + daily AI quota (``authz``) + hard request timeout.
 
     Guards only the path prefixes in ``_GUARDED_PATH_PREFIXES``:
     ``/api/tools/*``, ``/api/chat``, ``/api/study-material``,
     ``/api/flashcards``, ``/api/re-evaluate*`` and ``/api/extract-text/*``.
 
-    The timeout is read per request from ``REQUEST_TIMEOUT_SECONDS``
-    (default 30s, ``<= 0`` disables it) so it can be tuned at runtime.
+    * Rate limit: ``authz.check_rate_limit`` (short sliding window).
+    * Daily quota: ``authz.check_daily_ai_quota`` — a per-user budget for
+      the UTC day, configured with ``AI_DAILY_QUOTA_STUDENT`` (default
+      100) and ``AI_DAILY_QUOTA_FACULTY`` (default 500); the role comes
+      from the JWT ``role`` claim (issued at login).
+    * Timeout: read per request from ``REQUEST_TIMEOUT_SECONDS``
+      (default 30s, ``<= 0`` disables it) so it can be tuned at runtime.
     """
 
     def __init__(self, app, groups=_GUARDED_PATH_PREFIXES,
@@ -201,15 +213,16 @@ class _RequestGuardsMiddleware:
         return None
 
     @staticmethod
-    def _token_subject(scope) -> Optional[str]:
-        """Return the JWT ``sub`` (user id) when a valid bearer token exists."""
+    def _token_payload(scope) -> Optional[dict]:
+        """Return the decoded JWT (``sub`` + ``role``) when a valid bearer
+        token exists; ``None`` for anonymous or invalid tokens."""
         for raw_key, raw_value in scope.get("headers") or []:
             if raw_key.lower() == b"authorization":
                 parts = raw_value.decode("latin-1").split()
                 if len(parts) == 2 and parts[0].lower() == "bearer":
                     payload = decode_access_token(parts[1])
                     if payload and payload.get("sub"):
-                        return str(payload["sub"])
+                        return payload
         return None
 
     @staticmethod
@@ -243,14 +256,21 @@ class _RequestGuardsMiddleware:
             return
         group, max_calls = matched
 
-        # 1) Per-user rate limit.  Anonymous or invalid tokens fall through to
-        #    the route's authentication dependency, which rejects them (401),
-        #    so unauthenticated callers are never throttled into false 429s.
-        subject = self._token_subject(scope)
+        # 1) Per-user rate limit, then the per-user daily AI budget.
+        #    Anonymous or invalid tokens fall through to the route's
+        #    authentication dependency, which rejects them (401), so
+        #    unauthenticated callers are never throttled into false 429s.
+        payload = self._token_payload(scope)
+        subject = str(payload["sub"]) if payload else None
         if subject:
             try:
                 authz.check_rate_limit(
                     f"{group}:{subject}", max_calls, self.window_seconds)
+            except HTTPException as exc:
+                await self._send_json(send, exc.status_code, str(exc.detail))
+                return
+            try:
+                authz.check_daily_ai_quota(subject, payload.get("role"))
             except HTTPException as exc:
                 await self._send_json(send, exc.status_code, str(exc.detail))
                 return
@@ -422,7 +442,7 @@ app.include_router(classroom_router, prefix="/api")
 from tools_routes import router as tools_router  # noqa: E402
 app.include_router(tools_router, prefix="/api")
 
-# ── AI Assessment Generator (teacher-only; uses server-side GEMINI_API_KEY) ─
+# ── AI Assessment Generator (teacher-only; uses the server-side LLM key) ──
 from ai_generator_routes import router as ai_generator_router  # noqa: E402
 app.include_router(ai_generator_router, prefix="/api")
 
@@ -466,8 +486,11 @@ def signup(user_data: schemas.UserSignUp, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(db_user)
 
-    # Create access token
-    access_token = create_access_token(data={"sub": str(db_user.id)})
+    # Create access token.  The role claim lets middleware apply the right
+    # per-role daily AI quota without a DB lookup; get_current_user still
+    # loads the authoritative role from the database on every request.
+    access_token = create_access_token(
+        data={"sub": str(db_user.id), "role": db_user.role})
 
     return {
         "access_token": access_token,
@@ -488,8 +511,9 @@ def login(credentials: schemas.UserLogin, db: Session = Depends(get_db)):
             detail="Invalid email or password"
         )
 
-    # Create access token
-    access_token = create_access_token(data={"sub": str(user.id)})
+    # Create access token (role claim drives the daily AI quota tier).
+    access_token = create_access_token(
+        data={"sub": str(user.id), "role": user.role})
 
     return {
         "access_token": access_token,
@@ -1724,7 +1748,7 @@ def student_chat(
                 "---\n\n"
                 "#### 🎯 Knowledge Check\n"
                 "*If you push against a heavy stone wall with 50 N of force, how much force is the wall exerting back on you?* (Answer: exactly 50 N in the opposite direction!)\n\n"
-                "*(Note: You are currently receiving offline tutor guidance. To enable live generative AI responses, configure a valid `GEMINI_API_KEY` in `backend/.env`.)*"
+                "*(Note: You are currently receiving offline tutor guidance. To enable live generative AI responses, configure `LLM_BASE_URL` (and `LLM_API_KEY` if required) in `backend/.env`.)*"
             )
         elif "binary search" in query:
             reply = (
@@ -1740,7 +1764,7 @@ def student_chat(
                 "4. If `target < arr[mid]`, eliminate the right half: `high = mid - 1`.\n"
                 "5. If `target > arr[mid]`, eliminate the left half: `low = mid + 1`.\n"
                 "6. If `low > high`, target is not in array.\n\n"
-                "*(Note: Running in offline tutor mode. Set a valid `GEMINI_API_KEY` in `backend/.env` for dynamic responses.)*"
+                "*(Note: Running in offline tutor mode. Set `LLM_BASE_URL` (and `LLM_API_KEY` if required) in `backend/.env` for dynamic responses.)*"
             )
         elif "oop" in query or "object oriented" in query or "polymorphism" in query:
             reply = (
@@ -1749,7 +1773,7 @@ def student_chat(
                 "2. **Abstraction:** Hiding complex implementation details and exposing only essential interfaces (e.g. abstract classes and interfaces).\n"
                 "3. **Inheritance:** Enabling a child class to inherit fields and behaviors from a parent class, promoting code reusability (`class Dog extends Animal`).\n"
                 "4. **Polymorphism:** The ability of different objects to respond to the same interface or method call in different ways (Method Overriding & Overloading).\n\n"
-                "*(Note: Running in offline tutor mode. Set a valid `GEMINI_API_KEY` in `backend/.env` for dynamic responses.)*"
+                "*(Note: Running in offline tutor mode. Set `LLM_BASE_URL` (and `LLM_API_KEY` if required) in `backend/.env` for dynamic responses.)*"
             )
         elif "summary" in query or "summarize" in query:
             reply = "📚 **Document Summary**\n\nBased on your loaded context materials, here is what you need to know:\n\n1. The document extensively covers fundamental theoretical concepts related to your course outcomes.\n2. Real-world applications and methodological frameworks are the core focus.\n3. I highly recommend reviewing the concluding sections for deeper insights before your next test."
@@ -2712,13 +2736,7 @@ def parse_outcomes_text(
     """
     require_faculty(current_user)
     check_rate_limit(f"parse-outcomes:{current_user['id']}", 10, 60)
-    # pyrefly: ignore [missing-import]
-    from google import genai
-    # pyrefly: ignore [missing-import]
-    from google.genai import types
-    import os
-    import json
-    
+
     FINAL_PROMPT = """You are a strict academic syllabus parser.
 
 Your task is to extract ONLY:
@@ -2771,26 +2789,48 @@ OUTPUT FORMAT (STRICT JSON ONLY):
   "lab_outcomes": []
 }"""
 
+    # Go through the configured AI provider (default: any OpenAI-compatible
+    # endpoint) instead of calling a vendor SDK directly from the route.
+    schema = {
+        "type": "object",
+        "properties": {
+            "course_outcomes": {"type": "array", "items": {"type": "string"}},
+            "lab_outcomes": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["course_outcomes", "lab_outcomes"],
+        "additionalProperties": False,
+    }
+
+    from services.ai import (
+        get_provider,
+        AIAuthError,
+        AIRateLimitError,
+        AITimeoutError,
+        AIValidationError,
+        AIUnknownError,
+    )
+
     try:
-        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash"),
-            contents=f"{FINAL_PROMPT}\n\n{request.text}",
-            config=types.GenerateContentConfig(
-                temperature=0.2,
-                response_mime_type="application/json",
-            ),
+        data = get_provider().generate_json(
+            system=FINAL_PROMPT,
+            user=request.text,
+            json_schema=schema,
+            schema_name="parsed_outcomes",
+            temperature=0.2,
         )
-        response_text = response.text or "{}"
-        
-        # Extract JSON from response
-        start = response_text.find("{")
-        end = response_text.rfind("}") + 1
-        json_str = response_text[start:end]
-        data = json.loads(json_str)
-    except Exception as e:
-        print(f"Error parsing outcomes with stricter AI: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to parse syllabus outcomes with AI")
+    except AIAuthError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except AIRateLimitError as e:
+        raise HTTPException(status_code=429, detail=str(e))
+    except AITimeoutError as e:
+        raise HTTPException(status_code=504, detail=str(e))
+    except AIValidationError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except AIUnknownError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    if not isinstance(data, dict):
+        data = {}
 
     results = []
     

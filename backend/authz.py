@@ -19,8 +19,10 @@ Policy summary (see docs/ROUTE_AUTHORIZATION_MATRIX.md):
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from fastapi import HTTPException, status
@@ -423,6 +425,68 @@ def check_rate_limit(key: str, max_calls: int, window_seconds: float) -> None:
 
 
 def reset_rate_limits() -> None:
-    """Test helper: clear all limiter buckets."""
+    """Test helper: clear all limiter buckets and daily AI quota counters."""
     with _RATE_LOCK:
         _RATE_BUCKETS.clear()
+    with _DAILY_LOCK:
+        _DAILY_STATE["day"] = None
+        _DAILY_STATE["counts"] = {}
+
+
+# ---------------------------------------------------------------------------
+# Per-user daily AI quota (separate from the short sliding-window limiter)
+# ---------------------------------------------------------------------------
+
+# Keyed by UTC date so the budget resets at midnight UTC; guarded by its own
+# lock because the middleware calls it on every guarded AI request.
+_DAILY_LOCK = threading.Lock()
+_DAILY_STATE: dict = {"day": None, "counts": {}}
+
+
+def _daily_quota(role: Optional[str]) -> int:
+    """Daily AI budget for ``role``, read from the environment each call.
+
+    ``AI_DAILY_QUOTA_STUDENT`` (default 100) applies to students and to
+    tokens issued before the role claim existed; ``AI_DAILY_QUOTA_FACULTY``
+    (default 500) applies to faculty and administrators.  A value ``<= 0``
+    disables the quota entirely.
+    """
+    faculty = is_faculty({"role": role})
+    name = "AI_DAILY_QUOTA_FACULTY" if faculty else "AI_DAILY_QUOTA_STUDENT"
+    default = "500" if faculty else "100"
+    try:
+        return int(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def check_daily_ai_quota(user_id: str, role: Optional[str] = None) -> None:
+    """Raise HTTP 429 once ``user_id`` exhausts their daily AI budget.
+
+    The budget is shared across every guarded AI endpoint (/api/tools,
+    /api/chat, /api/study-material, /api/flashcards, /api/re-evaluate and
+    /api/extract-text) and resets at 00:00 UTC.  It complements (and does
+    not replace) the short-window :func:`check_rate_limit`.
+    """
+    limit = _daily_quota(role)
+    if limit <= 0:
+        return  # quota disabled by configuration
+    today = datetime.now(timezone.utc).date().isoformat()
+    key = f"{user_id}:{today}"
+    with _DAILY_LOCK:
+        if _DAILY_STATE["day"] != today:
+            # New UTC day: the old counts are stale, drop them all.
+            _DAILY_STATE["day"] = today
+            _DAILY_STATE["counts"] = {}
+        counts = _DAILY_STATE["counts"]
+        used = counts.get(key, 0)
+        if used >= limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Daily AI quota reached ({limit} requests per day). "
+                    "Your quota resets at midnight UTC — try again tomorrow "
+                    "or contact your administrator to raise the limit."
+                ),
+            )
+        counts[key] = used + 1

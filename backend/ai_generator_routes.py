@@ -693,6 +693,9 @@ def list_bank_mcqs(
 ):
     """Alias for /ai/mcqs. The Quiz tab calls this so the URL
     matches the UI label ('MCQ Bank')."""
+    # Explicit faculty gate (the delegate enforces this too): only teachers
+    # may read the shared MCQ bank — students/admins get 403, never data.
+    _require_teacher(current_user)
     return list_ai_mcqs(db=db, current_user=current_user)
 
 

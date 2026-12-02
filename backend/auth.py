@@ -6,20 +6,46 @@ import bcrypt
 from jose import JWTError, jwt
 from datetime import timedelta, datetime, timezone
 import os
+from typing import Optional
 
 # Configuration
-_ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).lower()
+_ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "")).strip().lower()
 _IS_PRODUCTION = _ENVIRONMENT in {"production", "prod", "staging"}
 
-SECRET_KEY = os.getenv("SECRET_KEY")
-if not SECRET_KEY:
-    if _IS_PRODUCTION:
+# The ONLY environments where running without an explicit SECRET_KEY is
+# allowed.  Anything else — production, staging, or an unset/unknown
+# ENVIRONMENT — must fail at startup instead of silently signing JWTs
+# with a guessable key.
+_INSECURE_ENVIRONMENTS = frozenset({"development", "test"})
+_DEV_FALLBACK_KEY = "dev-only-insecure-secret-key-change-me"
+
+
+def resolve_secret_key(raw_key: Optional[str], environment: str) -> str:
+    """Return the JWT signing key, refusing unsafe startup configurations.
+
+    ``SECRET_KEY`` is required unless ``environment`` is *explicitly*
+    ``development`` or ``test`` (case-insensitive, surrounding whitespace
+    ignored).  An unset ENVIRONMENT therefore fails loudly rather than
+    falling back to the development key.
+    """
+    if raw_key:
+        return raw_key
+    if environment.strip().lower() not in _INSECURE_ENVIRONMENTS:
         raise RuntimeError(
-            "SECRET_KEY must be set in production. Refusing to start with the "
-            "insecure development fallback."
+            "SECRET_KEY is required when ENVIRONMENT is "
+            f"'{environment.strip() or '<unset>'}' — the insecure development "
+            "fallback is only allowed when ENVIRONMENT is explicitly "
+            "'development' or 'test'. Set SECRET_KEY (recommended), or set "
+            "ENVIRONMENT=development for local development only."
         )
-    # Development/test only.  Never used when ENVIRONMENT=production.
-    SECRET_KEY = "dev-only-insecure-secret-key-change-me"
+    return _DEV_FALLBACK_KEY
+
+
+SECRET_KEY = resolve_secret_key(os.getenv("SECRET_KEY"), _ENVIRONMENT)
+if not os.getenv("SECRET_KEY"):
+    # Development/test only.  The fallback value is a well-known constant
+    # shipped in source (never a real secret); it is never used when a
+    # SECRET_KEY is configured.
     print(
         "WARNING: SECRET_KEY is not set. Using a development-only fallback. "
         "Set SECRET_KEY before deploying."

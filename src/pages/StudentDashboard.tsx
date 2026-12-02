@@ -31,6 +31,7 @@ import {
   Loader2, Printer, Target, FileText, ClipboardList, Pin,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { openSecureFile } from "@/lib/secureFile";
 import { useTranslation } from "react-i18next";
 import { loadPageNamespace } from "@/i18n";
 import { format } from "date-fns";
@@ -697,10 +698,7 @@ export default function StudentDashboard() {
                                   size="sm" variant="outline"
                                   onClick={() => {
                                     if (mat.filePath) {
-                                      window.open(
-                                        `${import.meta.env.VITE_API_URL?.replace("/api", "") || "http://localhost:8002"}/uploads/${mat.filePath}`,
-                                        "_blank"
-                                      );
+                                      void openSecureFile("material", mat.filePath);
                                     } else {
                                       setViewingMaterialText({ title: mat.fileName, content: mat.extractedText });
                                     }
@@ -728,16 +726,16 @@ export default function StudentDashboard() {
                       return <p className="text-muted-foreground text-sm italic">{t("studentDashboard:classwork.noClasswork")}</p>;
                     }
                     if (classAssignments.length === 0) return null;
-                    const BACKEND_URL = (import.meta.env.VITE_API_URL || "http://localhost:8000/api").replace("/api", "");
                     return (
                       <div className="space-y-4">
                         <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">{t("studentDashboard:classwork.assignmentsHeader")}</h3>
                         {classAssignments.map((a) => {
                           const isSubmitted = a.submission_status === "submitted" || a.submission_status === "graded" || a.done;
                           const isGraded = a.submission_status === "graded";
-                          const pdfUrl = a.submission_pdf_path
-                            ? `${BACKEND_URL}/uploads/${a.submission_pdf_path}`
-                            : null;
+                          // Download through the authenticated /api/files endpoint:
+                          // the row id identifies the submission, pdf_path only
+                          // tells us a PDF exists.
+                          const submissionId = a.submission_pdf_path ? a.submission_id ?? null : null;
                           return (
                             <Card key={a.id} className={`shadow-sm border-2 transition-all ${
                               isGraded ? "border-emerald-200 bg-emerald-50/30" :
@@ -813,11 +811,11 @@ export default function StudentDashboard() {
                                     </Button>
 
                                     {/* View submitted PDF */}
-                                    {pdfUrl && (
+                                    {submissionId && (
                                       <Button
                                         variant="outline" size="sm"
                                         className="text-xs h-8 gap-1.5 border-blue-300 text-blue-700 hover:bg-blue-50"
-                                        onClick={() => window.open(pdfUrl, "_blank")}
+                                        onClick={() => void openSecureFile("submission", submissionId, "pdf")}
                                       >
                                         <FileCheck className="h-3.5 w-3.5" /> {t("studentDashboard:classwork.mySubmission")}
                                       </Button>

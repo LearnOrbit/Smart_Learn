@@ -12,6 +12,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { openSecureFile } from "@/lib/secureFile";
+import SecureFileImage from "@/components/SecureFileImage";
 import {
   Plus, FileText, Users, Trash2, MoreVertical,
   Copy, UserCheck, Check, X, Megaphone, Pin, Send,
@@ -701,7 +703,7 @@ export default function TeacherDashboard() {
                               </div>
                               <div className="flex items-center gap-1">
                                 <Button size="icon" variant="ghost" className="h-8 w-8 text-primary hover:bg-primary/10" onClick={() => {
-                                  if (mat.filePath) window.open(`${import.meta.env.VITE_API_URL?.replace("/api", "") || "http://localhost:8002"}/uploads/${mat.filePath}`, "_blank");
+                                  if (mat.filePath) void openSecureFile("material", mat.filePath);
                                   else setViewingMaterialText({ title: mat.fileName, content: mat.extractedText });
                                 }}>
                                   <FileText className="h-4 w-4" />
@@ -896,8 +898,7 @@ export default function TeacherDashboard() {
             ) : (
               <div className="grid gap-3">
                 {submissions.map((s: SubmissionItem) => {
-                  const BACKEND_URL = (import.meta.env.VITE_API_URL || "http://localhost:8000/api").replace("/api", "");
-                  const pdfUrl = s.pdf_path ? `${BACKEND_URL}/uploads/${s.pdf_path}` : null;
+                  const hasPdf = !!s.pdf_path;
                   return (
                     <Card key={s.id} className="shadow-sm border-slate-200">
                       <CardContent className="pt-4 space-y-3">
@@ -915,8 +916,8 @@ export default function TeacherDashboard() {
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
-                            {pdfUrl && (
-                              <Button size="sm" variant="outline" className="text-xs h-8 gap-1.5 border-blue-300 text-blue-700 hover:bg-blue-50" onClick={() => window.open(pdfUrl, "_blank")}>
+                            {hasPdf && (
+                              <Button size="sm" variant="outline" className="text-xs h-8 gap-1.5 border-blue-300 text-blue-700 hover:bg-blue-50" onClick={() => void openSecureFile("submission", s.id, "pdf")}>
                                 <FileText className="h-3.5 w-3.5" /> {t("teacherDashboard:grading.viewPdf")}
                               </Button>
                             )}
@@ -931,7 +932,7 @@ export default function TeacherDashboard() {
                           <p className="text-sm bg-muted/50 p-3 rounded-md">{s.content}</p>
                         )}
                         {s.image_path && (
-                          <img src={`${(import.meta.env.VITE_API_URL || "http://localhost:8000/api").replace(/\/api$/, "")}/uploads/${s.image_path}`} alt="Submission" className="rounded-md max-h-48 object-contain border" />
+                          <SecureFileImage kind="submission" fileId={s.id} field="image" alt="Submission" className="rounded-md max-h-48 object-contain border" />
                         )}
                         {s.extracted_text && (
                           <div className="rounded-md bg-accent/30 border border-accent p-3 text-sm space-y-1">
